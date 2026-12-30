@@ -49,6 +49,10 @@ struct MultiPchPlan {
     std::vector<std::vector<int32_t>> anchor_groups;
     std::vector<int32_t> synth_fids;
     std::vector<int8_t>  tu_pch_id;
+    std::vector<uint32_t> tu_pch_mask;
+    std::vector<uint64_t> pch_bytes;
+    std::vector<uint64_t> input_def_hashes;
+    std::vector<uint8_t>  hdr_expands_priv;
 };
 
 // ============================================================
@@ -165,6 +169,7 @@ struct VfsIncReq {
     bool is_quoted;
     bool is_next;
     bool pre_def;
+    uint8_t if_depth;
     std::string rel;
 };
 
@@ -378,6 +383,8 @@ struct HostVfsBuilder {
     std::vector<int>         inc_dir_fds;
     std::string predefs;
     uint32_t input_defs_base = 0;
+    bool     input_defs_late = false;
+    std::vector<uint8_t> hdr_has_comp_inc;
     std::string cached_cwd;
 
     std::string paths_buf;
@@ -396,6 +403,7 @@ struct HostVfsBuilder {
     uint32_t cur_data_off = 0;
 
     std::vector<std::vector<int32_t>> file_direct_incs;
+    std::vector<std::vector<int32_t>> file_uncond_incs;
     std::vector<std::vector<int32_t>> file_pre_def_incs;
     std::unordered_map<std::string, int32_t> path_to_id;
     std::unordered_set<std::string> missing_paths;
@@ -525,7 +533,74 @@ struct HostVfsBuilder {
         char* const base = buf;
         char* const end = buf + rd;
         bool seen_def = false;
+        bool seen_code = false;
+        const char* prefix_p = base;
+        const char* blk_p = base;
+        bool in_blk_c = false, in_str_c = false, in_chr_c = false;
         int  if_depth = 0;
+
+        auto advance_comment_state = [&](const char* upto) {
+            while (blk_p < upto) {
+                char c = *blk_p;
+                if (in_blk_c) {
+                    if (c == '*' && blk_p + 1 < end && blk_p[1] == '/') { in_blk_c = false; blk_p += 2; continue; }
+                    blk_p++; continue;
+                }
+                if (in_str_c) {
+                    if (c == '\\' && blk_p + 1 < end) { blk_p += 2; continue; }
+                    if (c == '"' || c == '\n') in_str_c = false;
+                    blk_p++; continue;
+                }
+                if (in_chr_c) {
+                    if (c == '\\' && blk_p + 1 < end) { blk_p += 2; continue; }
+                    if (c == '\'' || c == '\n') in_chr_c = false;
+                    blk_p++; continue;
+                }
+                if (c == '/' && blk_p + 1 < end && blk_p[1] == '*') { in_blk_c = true; blk_p += 2; continue; }
+                if (c == '/' && blk_p + 1 < end && blk_p[1] == '/') {
+                    const char* nl = (const char*)memchr(blk_p + 2, '\n', (size_t)(end - (blk_p + 2)));
+                    blk_p = nl ? (nl + 1) : end;
+                    continue;
+                }
+                if (c == '"') { in_str_c = true; blk_p++; continue; }
+                if (c == '\'') { in_chr_c = true; blk_p++; continue; }
+                blk_p++;
+            }
+        };
+
+        auto scan_prefix_code = [&](const char* upto) {
+            while (prefix_p < upto) {
+                char c = *prefix_p;
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { prefix_p++; continue; }
+                if (c == '/' && prefix_p + 1 < end && prefix_p[1] == '/') {
+                    const char* nl = (const char*)memchr(prefix_p + 2, '\n', (size_t)(end - (prefix_p + 2)));
+                    prefix_p = nl ? (nl + 1) : end;
+                    continue;
+                }
+                if (c == '/' && prefix_p + 1 < end && prefix_p[1] == '*') {
+                    prefix_p += 2;
+                    while (prefix_p + 1 < end && !(prefix_p[0] == '*' && prefix_p[1] == '/')) prefix_p++;
+                    prefix_p = (prefix_p + 1 < end) ? (prefix_p + 2) : end;
+                    continue;
+                }
+                seen_code = true;
+                return;
+            }
+        };
+
+        auto advance_past_directive = [&](const char* le) {
+            const char* cur_le = le;
+            while (cur_le < end) {
+                const char* t = cur_le;
+                while (t > base && (t[-1] == ' ' || t[-1] == '\t' || t[-1] == '\r')) t--;
+                bool cont = (t > base && t[-1] == '\\');
+                prefix_p = cur_le + 1;
+                if (!cont || prefix_p >= end) break;
+                const char* nl = (const char*)memchr(prefix_p, '\n', (size_t)(end - prefix_p));
+                cur_le = nl ? nl : end;
+            }
+            if (cur_le == end) prefix_p = end;
+        };
 
         auto handle_hash = [&](const char* hp) {
             const char* b = hp;
@@ -534,8 +609,16 @@ struct HostVfsBuilder {
                 if (ch != ' ' && ch != '\t' && ch != '\r') return;
                 b--;
             }
+            advance_comment_state(hp);
+            if (in_blk_c || in_str_c || in_chr_c) return;
             const char* le = (const char*)memchr(hp, '\n', (size_t)(end - hp));
             if (!le) le = end;
+
+            if (!seen_def && !seen_code && if_depth == 0) {
+                scan_prefix_code(b);
+                if (prefix_p > hp) return; // '#' lies inside a leading block comment
+                if (!seen_code) advance_past_directive(le);
+            }
 
             const char* p = hp + 1;
             while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
@@ -576,7 +659,8 @@ struct HostVfsBuilder {
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
             if (!ne || ne == ns) return;
-            reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns))});
+            uint8_t d = (if_depth > 255) ? 255u : (uint8_t)if_depth;
+            reqs.push_back({open_ch == '"', is_next, (!seen_def && !seen_code && if_depth == 0), d, std::string(ns, (size_t)(ne - ns))});
         };
 
         size_t i = 0;
@@ -958,6 +1042,7 @@ struct HostVfsBuilder {
         payloads.push_back(std::move(pl));
 
         file_direct_incs.emplace_back();
+        file_uncond_incs.emplace_back();
         file_pre_def_incs.emplace_back();
         path_to_id[rf.np] = id;
         bfs.push(id);
@@ -1044,6 +1129,7 @@ struct HostVfsBuilder {
         payloads.push_back(std::move(pl));
 
         file_direct_incs.emplace_back();
+        file_uncond_incs.emplace_back();
         file_pre_def_incs.emplace_back();
         path_to_id[vpath] = id;
         return id;
@@ -1172,18 +1258,22 @@ struct HostVfsBuilder {
         for (size_t i = 0; i < L; i++) {
             int32_t fid = level[i];
             const auto& rq_vec = get_file_incs(fid);
-            std::vector<int32_t> resolved_all, resolved_pre;
+            uint8_t max_uncond_depth = (files[fid].guard_hash != 0) ? 1u : 0u;
+            std::vector<int32_t> resolved_all, resolved_uncond, resolved_pre;
             resolved_all.reserve(rq_vec.size());
+            resolved_uncond.reserve(rq_vec.size());
             resolved_pre.reserve(rq_vec.size());
             for (size_t r = 0; r < rq_vec.size(); r++) {
                 int64_t ref = req_ref[i][r];
                 int32_t target = (ref <= -2) ? job_fid[(size_t)(-2 - ref)] : (int32_t)ref;
                 if (target >= 0) {
                     resolved_all.push_back(target);
+                    if (rq_vec[r].if_depth <= max_uncond_depth) resolved_uncond.push_back(target);
                     if (rq_vec[r].pre_def) resolved_pre.push_back(target);
                 }
             }
             file_direct_incs[fid] = std::move(resolved_all);
+            file_uncond_incs[fid] = std::move(resolved_uncond);
             file_pre_def_incs[fid] = std::move(resolved_pre);
         }
     }
@@ -1193,17 +1283,21 @@ struct HostVfsBuilder {
         const std::vector<int32_t>& tu_fids,
         const std::vector<int32_t>& force_fids,
         uint32_t max_pchs,
-        MultiPchPlan& plan)
+        MultiPchPlan& plan,
+        const std::vector<uint8_t>* forbid_hdrs = nullptr)
     {
         plan.anchor_fids.clear();
         plan.anchor_groups.clear();
         plan.synth_fids.clear();
         plan.tu_pch_id.assign(tu_fids.size(), -1);
+        plan.tu_pch_mask.assign(tu_fids.size(), 0u);
+        plan.pch_bytes.clear();
         if (max_pchs == 0 || tu_fids.size() < 16 || files.empty()) return;
 
         const uint32_t nf = (uint32_t)files.size();
         const uint32_t W = (nf + 63u) / 64u;
-        auto compute_closure = [&](const std::vector<int32_t>& roots, uint64_t* out_bs) {
+        auto compute_closure = [&](const std::vector<int32_t>& roots, uint64_t* out_bs,
+                                   const std::vector<std::vector<int32_t>>& edges) {
             memset(out_bs, 0, sizeof(uint64_t) * W);
             std::vector<int32_t> stk = roots;
             while (!stk.empty()) {
@@ -1212,7 +1306,7 @@ struct HostVfsBuilder {
                 uint64_t mask = 1ULL << ((uint32_t)u & 63u);
                 if (out_bs[(uint32_t)u >> 6] & mask) continue;
                 out_bs[(uint32_t)u >> 6] |= mask;
-                for (int32_t v : file_direct_incs[u]) {
+                for (int32_t v : edges[u]) {
                     if (v >= 0 && (uint32_t)v < nf && !(out_bs[(uint32_t)v >> 6] & (1ULL << ((uint32_t)v & 63u))))
                         stk.push_back(v);
                 }
@@ -1220,7 +1314,18 @@ struct HostVfsBuilder {
         };
 
         std::vector<uint64_t> forced_bs(W, 0);
-        compute_closure(force_fids, forced_bs.data());
+        compute_closure(force_fids, forced_bs.data(), file_uncond_incs);
+        std::vector<uint64_t> forbid_bs(W, 0);
+        bool has_forbid_hdrs = false;
+        if (forbid_hdrs) {
+            size_t lim = (forbid_hdrs->size() < (size_t)nf) ? forbid_hdrs->size() : (size_t)nf;
+            for (size_t f = 0; f < lim; ++f) {
+                if ((*forbid_hdrs)[f]) {
+                    forbid_bs[f >> 6] |= (1ULL << (f & 63u));
+                    has_forbid_hdrs = true;
+                }
+            }
+        }
 
         const uint32_t nt = (uint32_t)tu_fids.size();
         std::vector<uint32_t> direct_freq(nf, 0);
@@ -1248,7 +1353,7 @@ struct HostVfsBuilder {
         global_vfs_pool().parallel_for(nh, [&](size_t idx) {
             int32_t h = uniq_hdrs[idx];
             uint64_t* bs = hdr_closures.data() + idx * W;
-            compute_closure({h}, bs);
+            compute_closure({h}, bs, file_uncond_incs);
             for (uint32_t w = 0; w < W; w++) bs[w] &= ~forced_bs[w];
         }, 8);
 
@@ -1308,6 +1413,7 @@ struct HostVfsBuilder {
         struct Cand { int32_t fid; uint64_t cbytes; uint64_t score; uint64_t bs_hash; double avg_pos; const uint64_t* bs; };
         std::vector<Cand> raw_cands;
         raw_cands.reserve(512);
+        std::vector<uint64_t> tmp_all_bs(has_forbid_hdrs ? W : 0, 0);
         for (uint32_t h = 0; h < nf; h++) {
             if (direct_freq[h] < min_df) continue;
             if (forced_bs[h >> 6] & (1ULL << (h & 63u))) continue;
@@ -1315,6 +1421,14 @@ struct HostVfsBuilder {
             int32_t sl = uniq_hdr_slot[h];
             if (sl < 0) continue;
             const uint64_t* bs = hdr_closures.data() + (size_t)sl * W;
+            if (has_forbid_hdrs) {
+                compute_closure({(int32_t)h}, tmp_all_bs.data(), file_direct_incs);
+                bool bad = false;
+                for (uint32_t w = 0; w < W; w++) {
+                    if (tmp_all_bs[w] & forbid_bs[w]) { bad = true; break; }
+                }
+                if (bad) continue;
+            }
             uint64_t cb = bitset_bytes(bs);
             if (cb < min_cb) continue;
             uint32_t hw = h >> 6;
@@ -1579,11 +1693,13 @@ struct HostVfsBuilder {
             int8_t pid = (int8_t)plan.anchor_fids.size();
             plan.anchor_fids.push_back(comp_fids[0]);
             plan.anchor_groups.push_back(comp_fids);
+            plan.pch_bytes.push_back(comp_bytes);
             pch_bs_list.push_back(comp_bs);
             pch_bytes_list.push_back(comp_bytes);
 
             uint32_t cnt = 0;
             for (uint32_t t : match_tus) {
+                if (pid < 32) plan.tu_pch_mask[t] |= (1u << (uint32_t)pid);
                 if (comp_bytes <= tu_saved[t]) continue;
                 tu_saved[t] = comp_bytes;
                 plan.tu_pch_id[t] = pid;
@@ -1752,8 +1868,73 @@ struct HostVfsBuilder {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         }
 
+        // Hoist --input-define entries that are identical across every TU (when >= 2 TUs)
+        // into shared predefs so header caches and Multi-PCH are not disabled by common flags.
+        std::vector<std::string> hoisted_input_defs;
+        InputDefines effective_input_defines;
+        const InputDefines* active_input_defs = &input_defines;
+        if (!input_defines.empty()) {
+            if (input_defines.size() != tu_paths.size()) {
+                close_inc_dir_fds();
+                return {};
+            }
+            if (tu_paths.size() >= 2) {
+                std::unordered_map<std::string, std::pair<std::string, size_t>> common_map;
+                std::unordered_set<std::string> non_hoistable;
+                for (size_t i = 0; i < input_defines.size(); ++i) {
+                    std::unordered_map<std::string, std::string> seen_tu;
+                    for (const auto& d : input_defines[i]) {
+                        auto eq = d.find('=');
+                        std::string nm = (eq == std::string::npos) ? d : d.substr(0, eq);
+                        if (nm.empty()) continue;
+                        auto sit = seen_tu.find(nm);
+                        if (sit != seen_tu.end()) {
+                            if (sit->second != d) non_hoistable.insert(nm);
+                            continue;
+                        }
+                        seen_tu.emplace(nm, d);
+                        if (i == 0) {
+                            common_map.emplace(nm, std::make_pair(d, (size_t)1));
+                        } else {
+                            auto it = common_map.find(nm);
+                            if (it != common_map.end() && it->second.first == d) {
+                                it->second.second++;
+                            } else {
+                                non_hoistable.insert(nm);
+                            }
+                        }
+                    }
+                }
+                std::unordered_set<std::string> hoisted_names;
+                for (const auto& d : input_defines[0]) {
+                    auto eq = d.find('=');
+                    std::string nm = (eq == std::string::npos) ? d : d.substr(0, eq);
+                    if (non_hoistable.count(nm) || hoisted_names.count(nm)) continue;
+                    auto it = common_map.find(nm);
+                    if (it != common_map.end() && it->second.second == input_defines.size()) {
+                        hoisted_names.insert(nm);
+                        hoisted_input_defs.push_back(d);
+                    }
+                }
+                if (!hoisted_names.empty()) {
+                    effective_input_defines.resize(input_defines.size());
+                    for (size_t i = 0; i < input_defines.size(); ++i) {
+                        for (const auto& d : input_defines[i]) {
+                            auto eq = d.find('=');
+                            std::string nm = (eq == std::string::npos) ? d : d.substr(0, eq);
+                            if (!hoisted_names.count(nm)) effective_input_defines[i].push_back(d);
+                        }
+                    }
+                    active_input_defs = &effective_input_defines;
+                }
+            }
+        }
+
         bool is_kernel = (compile_flags & CF_KERNEL_MODEL) && !(compile_flags & CF_AARCH64);
         for (auto& d : cli_defines) {
+            if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
+        }
+        for (auto& d : hoisted_input_defs) {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
 
@@ -1918,6 +2099,7 @@ struct HostVfsBuilder {
             }
         };
         for (const auto& def : cli_defines) append_define(pd, def);
+        for (const auto& def : hoisted_input_defs) append_define(pd, def);
         predefs = std::move(pd);
 
         paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));
@@ -1974,26 +2156,487 @@ struct HostVfsBuilder {
 
         close_inc_dir_fds();
 
-        if (out_pch_plan && max_pchs > 0) {
-            plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);
-        }
-
-        // Pass 0 decodes these private directives like other VFS content,
-        // including macro classification and mutability for #if folding.
-        // Keep them out of header lookup and dependency tracking.
+        input_defs_base = 0;
+        input_defs_late = false;
+        hdr_has_comp_inc.clear();
+        std::vector<uint64_t> input_def_hashes;
+        std::vector<uint8_t> hdr_expands_priv;
+        bool has_any_priv_defs = false;
         if (!input_defines.empty()) {
-            if (input_defines.size() != tu_file_ids.size() || max_pchs) return {};
-            input_defs_base = (uint32_t)files.size();
+            if (active_input_defs->size() != tu_file_ids.size()) return {};
             for (size_t i = 0; i < tu_file_ids.size(); ++i) {
                 // Unique roots are loaded in input order before any header.
                 if (tu_file_ids[i] != (int32_t)i) {
                     fprintf(stderr, "gpucc: --input-define requires distinct input paths\n");
                     return {};
                 }
-                std::string text;
-                for (const auto& def : input_defines[i]) append_define(text, def);
-                files[i].input_define_count = (uint32_t)input_defines[i].size();
-                add_virtual_file("<input-define-" + std::to_string(i) + ">", text);
+            }
+            // Collect all unique private --input-define macro names.
+            std::unordered_set<std::string> priv_names;
+            uint8_t start_mask[256] = {};
+            for (const auto& defs : *active_input_defs) {
+                for (const auto& d : defs) {
+                    has_any_priv_defs = true;
+                    auto eq = d.find('=');
+                    std::string nm = (eq == std::string::npos) ? d : d.substr(0, eq);
+                    if (!nm.empty() && priv_names.insert(nm).second) {
+                        start_mask[(unsigned char)nm[0]] = 1;
+                        input_def_hashes.push_back(fnv1a_hash(nm.data(), (uint32_t)nm.size()));
+                        std::string q = "\"" + nm + "\"";
+                        input_def_hashes.push_back(fnv1a_hash(q.data(), (uint32_t)q.size()));
+                    }
+                }
+            }
+            if (priv_names.empty()) {
+                input_defs_late = true;
+            } else {
+                // Fail closed if any CLI -D or hoisted --input-define references a private define
+                // (e.g. -DWRAP=PRIV), since predefs are parsed before headers and not scanned below.
+                auto is_id0 = [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+                auto is_id  = [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; };
+                auto skip_dir_ws = [](const char* s, size_t n, size_t& j) {
+                    while (j < n) {
+                        if (s[j] == ' ' || s[j] == '\t' || s[j] == '\r') { ++j; continue; }
+                        if (s[j] == '\\') {
+                            size_t k = j + 1;
+                            while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r')) ++k;
+                            if (k < n && s[k] == '\n') { j = k + 1; continue; }
+                        }
+                        if (s[j] == '/' && j + 1 < n && s[j + 1] == '*') {
+                            j += 2;
+                            while (j + 1 < n && !(s[j] == '*' && s[j + 1] == '/')) ++j;
+                            j = (j + 1 < n) ? (j + 2) : n;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                bool predef_safe = true;
+                auto check_predef_list = [&](const std::vector<std::string>& defs) {
+                    for (const auto& d : defs) {
+                        if (!predef_safe) return;
+                        auto sep = d.find_first_of("=(");
+                        std::string lhs = (sep == std::string::npos) ? d : d.substr(0, sep);
+                        if (!lhs.empty() && start_mask[(unsigned char)lhs[0]] && priv_names.count(lhs)) {
+                            predef_safe = false;
+                            return;
+                        }
+                        auto eq = d.find('=');
+                        if (eq == std::string::npos) continue;
+                        const char* s = d.data() + eq + 1;
+                        size_t n = d.size() - (eq + 1);
+                        bool in_s = false, in_c = false;
+                        for (size_t i = 0; i < n; ) {
+                            unsigned char ch = (unsigned char)s[i];
+                            if (in_s) { if (ch == '\\' && i + 1 < n) { i += 2; continue; } if (ch == '"') in_s = false; ++i; continue; }
+                            if (in_c) { if (ch == '\\' && i + 1 < n) { i += 2; continue; } if (ch == '\'') in_c = false; ++i; continue; }
+                            if (ch == '"') { in_s = true; ++i; continue; }
+                            if (ch == '\'') { in_c = true; ++i; continue; }
+                            if (is_id0(ch)) {
+                                size_t st = i++;
+                                while (i < n && is_id((unsigned char)s[i])) ++i;
+                                if (start_mask[ch] && priv_names.count(std::string(s + st, i - st))) {
+                                    if (getenv("GPUCC_TRACE"))
+                                        fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P0-predef %s)\n", d.c_str());
+                                    predef_safe = false;
+                                    return;
+                                }
+                                continue;
+                            }
+                            ++i;
+                        }
+                    }
+                };
+                check_predef_list(cli_defines);
+                check_predef_list(hoisted_input_defs);
+                // Mark forced-include transitive closure (strictly forbidden to reference any priv_name anywhere).
+                std::vector<uint8_t> is_forced(files.size(), 0);
+                std::vector<int32_t> fstk;
+                for (int32_t fid : built_force_fids) {
+                    if (fid >= 0 && (size_t)fid < files.size() && !is_forced[fid]) {
+                        is_forced[fid] = 1;
+                        fstk.push_back(fid);
+                    }
+                }
+                while (!fstk.empty()) {
+                    int32_t cur = fstk.back();
+                    fstk.pop_back();
+                    if ((size_t)cur < file_direct_incs.size()) {
+                        for (int32_t to : file_direct_incs[cur]) {
+                            if (to >= 0 && (size_t)to < files.size() && !is_forced[to]) {
+                                is_forced[to] = 1;
+                                fstk.push_back(to);
+                            }
+                        }
+                    }
+                }
+                // Check all non-root header files in parallel:
+                // - Root TU files (fid < first_hdr) are never scanned as headers: fail closed if forced,
+                //   and mark hdr_expands_priv[fid]=1 so no PCH can ever include an unscanned root TU file.
+                // - Forced headers: must not contain computed #includes or reference any priv_name anywhere.
+                // - Other headers: must not redefine priv_names or reference them in # directives; C-body
+                //   references mark hdr_expands_priv[fid] so PCHs exclude fid. Collect #define macros whose
+                //   bodies mention priv_names for transitive #if/#include/forced-header checks.
+                size_t first_hdr = tu_file_ids.size();
+                size_t nhdrs = (files.size() > first_hdr) ? (files.size() - first_hdr) : 0;
+                hdr_expands_priv.assign(files.size(), 0);
+                hdr_has_comp_inc.assign(files.size(), 0);
+                std::atomic<bool> safe_late{predef_safe};
+                for (size_t fid = 0; fid < first_hdr && fid < files.size(); ++fid) {
+                    if (is_forced[fid]) {
+                        if (getenv("GPUCC_TRACE"))
+                            fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P1-forced-root %s)\n",
+                                    paths_buf.c_str() + files[fid].path_off);
+                        safe_late.store(false, std::memory_order_relaxed);
+                    }
+                    hdr_expands_priv[fid] = 1;
+                }
+                std::mutex taint_mu;
+                std::unordered_set<std::string> tainted_macros;
+                global_vfs_pool().parallel_for(nhdrs, [&](size_t off) {
+                    if (!safe_late.load(std::memory_order_relaxed)) return;
+                    size_t fid = first_hdr + off;
+                    const auto& pl = payloads[fid];
+                    const char* s = pl.ptr ? pl.ptr : pl.virt_bytes.data();
+                    size_t n = pl.len;
+                    if (!s || n == 0) return;
+                    bool forced_hdr = (is_forced[fid] != 0);
+                    bool in_blk = false, in_lin = false, in_str = false, in_chr = false;
+                    bool at_bol = true, in_def = false, in_dir = false, def_tainted = false;
+                    std::string def_name;
+                    std::vector<std::string> local_tainted;
+                    auto finish_def = [&]() {
+                        if (in_def && def_tainted && !def_name.empty()) local_tainted.push_back(def_name);
+                        in_def = false; def_tainted = false; def_name.clear();
+                    };
+                    for (size_t i = 0; i < n; ) {
+                        unsigned char c = (unsigned char)s[i];
+                        if (in_lin) {
+                            if (c == '\n') { in_lin = false; at_bol = true; in_dir = false; finish_def(); }
+                            ++i; continue;
+                        }
+                        if (in_blk) {
+                            if (c == '*' && i + 1 < n && s[i + 1] == '/') { in_blk = false; i += 2; continue; }
+                            if (c == '\n') { at_bol = true; }
+                            ++i; continue;
+                        }
+                        if (in_str) {
+                            if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                            if (c == '"' || c == '\n') { in_str = false; if (c == '\n') { at_bol = true; in_dir = false; finish_def(); } }
+                            ++i; continue;
+                        }
+                        if (in_chr) {
+                            if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                            if (c == '\'' || c == '\n') { in_chr = false; if (c == '\n') { at_bol = true; in_dir = false; finish_def(); } }
+                            ++i; continue;
+                        }
+                        if (c == '\\') {
+                            size_t k = i + 1;
+                            while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r')) ++k;
+                            if (k < n && s[k] == '\n') { i = k + 1; continue; }
+                        }
+                        if (c == '/' && i + 1 < n && s[i + 1] == '/') { in_lin = true; i += 2; continue; }
+                        if (c == '/' && i + 1 < n && s[i + 1] == '*') { in_blk = true; i += 2; continue; }
+                        if (c == '"') { in_str = true; at_bol = false; ++i; continue; }
+                        if (c == '\'') { in_chr = true; at_bol = false; ++i; continue; }
+                        if (c == '\n') { at_bol = true; in_dir = false; finish_def(); ++i; continue; }
+                        if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { ++i; continue; }
+                        if (at_bol && c == '#') {
+                            at_bol = false;
+                            size_t j = i + 1;
+                            size_t j_plain = j;
+                            while (j_plain < n && (s[j_plain] == ' ' || s[j_plain] == '\t' || s[j_plain] == '\r')) ++j_plain;
+                            skip_dir_ws(s, n, j);
+                            bool hash_had_trivia = (j != j_plain);
+                            size_t ds = j;
+                            while (j < n && is_id((unsigned char)s[j])) ++j;
+                            size_t dl = j - ds;
+                            if ((dl == 7 && memcmp(s + ds, "include", 7) == 0) ||
+                                (dl == 12 && memcmp(s + ds, "include_next", 12) == 0)) {
+                                // Match scan_cr_and_includes_avx2 strictly: any comment, line-splice, or
+                                // macro-computed target is omitted from file_direct_incs -> treat as opaque.
+                                bool simple_inc = false;
+                                if (!hash_had_trivia) {
+                                    size_t k = j;
+                                    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r')) ++k;
+                                    if (k < n && (s[k] == '"' || s[k] == '<')) {
+                                        char close = (s[k] == '"') ? '"' : '>';
+                                        size_t q = k + 1;
+                                        while (q < n && s[q] != '\n' && s[q] != '\\' && s[q] != close) ++q;
+                                        if (q < n && s[q] == close && q > k + 1) simple_inc = true;
+                                    }
+                                }
+                                if (simple_inc) {
+                                    size_t k = j;
+                                    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r')) ++k;
+                                    char close = (s[k] == '"') ? '"' : '>';
+                                    size_t q = k + 1;
+                                    while (q < n && s[q] != close) ++q;
+                                    j = (q < n) ? (q + 1) : q;
+                                } else {
+                                    hdr_has_comp_inc[fid] = 1;
+                                    if (forced_hdr) {
+                                        if (getenv("GPUCC_TRACE"))
+                                            fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P1-forced-compinc %s)\n",
+                                                    paths_buf.c_str() + files[fid].path_off);
+                                        safe_late.store(false, std::memory_order_relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                            if (!forced_hdr && dl == 6 && memcmp(s + ds, "define", 6) == 0) {
+                                in_def = true; def_tainted = false;
+                                skip_dir_ws(s, n, j);
+                                size_t ms = j;
+                                while (j < n && is_id((unsigned char)s[j])) ++j;
+                                def_name.assign(s + ms, j - ms);
+                                if (def_name.empty()) {
+                                    if (getenv("GPUCC_TRACE"))
+                                        fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P1-malformed-def %s)\n",
+                                                paths_buf.c_str() + files[fid].path_off);
+                                    safe_late.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+                                if (start_mask[(unsigned char)def_name[0]] && priv_names.count(def_name)) {
+                                    if (getenv("GPUCC_TRACE"))
+                                        fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P1-redef %s: %s)\n",
+                                                paths_buf.c_str() + files[fid].path_off, def_name.c_str());
+                                    safe_late.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+                            } else {
+                                in_dir = true;
+                            }
+                            i = j;
+                            continue;
+                        }
+                        at_bol = false;
+                        if (is_id0(c)) {
+                            size_t start = i++;
+                            while (i < n && is_id((unsigned char)s[i])) ++i;
+                            size_t len = i - start;
+                            if (in_def) {
+                                if (start_mask[c] && priv_names.count(std::string(s + start, len))) {
+                                    def_tainted = true;
+                                }
+                            } else if (start_mask[c] && priv_names.count(std::string(s + start, len))) {
+                                if (forced_hdr || in_dir) {
+                                    if (getenv("GPUCC_TRACE"))
+                                        fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P1 %s: %.*s)\n",
+                                                paths_buf.c_str() + files[fid].path_off, (int)len, s + start);
+                                    safe_late.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+                                hdr_expands_priv[fid] = 1;
+                            }
+                            continue;
+                        }
+                        ++i;
+                    }
+                    finish_def();
+                    if (!local_tainted.empty()) {
+                        std::lock_guard<std::mutex> lk(taint_mu);
+                        for (auto& m : local_tainted) tainted_macros.insert(std::move(m));
+                    }
+                }, 8);
+
+                // Transitive check: ensure no wrapper macro referencing priv_names is expanded inside
+                // #if/#elif/#include in any header, or outside #define in a forced header.
+                // Also propagate taint through cli_defines / hoisted_input_defs (e.g. -DWRAP=W1).
+                // Any non-forced header expanding a tainted macro in C code (including token-pasting
+                // wrappers like MODULE_LICENSE) sets hdr_expands_priv[fid] so plan_multi_pch excludes
+                // it statically and gpu_build_multi_pch verifies PCH include bitmaps dynamically.
+                bool p2_converged = tainted_macros.empty();
+                for (int round = 0; round < 16 && safe_late.load(std::memory_order_relaxed) && !tainted_macros.empty(); ++round) {
+                    uint8_t tmask[256] = {};
+                    for (const auto& m : tainted_macros) if (!m.empty()) tmask[(unsigned char)m[0]] = 1;
+                    std::unordered_set<std::string> next_tainted;
+                    auto scan_predef_taint = [&](const std::vector<std::string>& defs) {
+                        for (const auto& d : defs) {
+                            auto eq = d.find('=');
+                            if (eq == std::string::npos) continue;
+                            auto sep = d.find_first_of("=(");
+                            std::string lhs = (sep == std::string::npos) ? d : d.substr(0, sep);
+                            if (lhs.empty() || tainted_macros.count(lhs)) continue;
+                            const char* s = d.data() + eq + 1;
+                            size_t n = d.size() - (eq + 1);
+                            bool in_s = false, in_c = false;
+                            for (size_t i = 0; i < n; ) {
+                                unsigned char ch = (unsigned char)s[i];
+                                if (in_s) { if (ch == '\\' && i + 1 < n) { i += 2; continue; } if (ch == '"') in_s = false; ++i; continue; }
+                                if (in_c) { if (ch == '\\' && i + 1 < n) { i += 2; continue; } if (ch == '\'') in_c = false; ++i; continue; }
+                                if (ch == '"') { in_s = true; ++i; continue; }
+                                if (ch == '\'') { in_c = true; ++i; continue; }
+                                if (is_id0(ch)) {
+                                    size_t st = i++;
+                                    while (i < n && is_id((unsigned char)s[i])) ++i;
+                                    if (tmask[ch] && tainted_macros.count(std::string(s + st, i - st))) {
+                                        next_tainted.insert(lhs);
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                ++i;
+                            }
+                        }
+                    };
+                    scan_predef_taint(cli_defines);
+                    scan_predef_taint(hoisted_input_defs);
+                    global_vfs_pool().parallel_for(nhdrs, [&](size_t off) {
+                        if (!safe_late.load(std::memory_order_relaxed)) return;
+                        size_t fid = first_hdr + off;
+                        const auto& pl = payloads[fid];
+                        const char* s = pl.ptr ? pl.ptr : pl.virt_bytes.data();
+                        size_t n = pl.len;
+                        if (!s || n == 0) return;
+                        bool in_blk = false, in_lin = false, in_str = false, in_chr = false;
+                        bool at_bol = true, in_def = false, def_tainted = false;
+                        std::string def_name;
+                        std::vector<std::string> local_tainted;
+                        auto finish_def = [&]() {
+                            if (in_def && def_tainted && !def_name.empty()) local_tainted.push_back(def_name);
+                            in_def = false; def_tainted = false; def_name.clear();
+                        };
+                        for (size_t i = 0; i < n; ) {
+                            unsigned char c = (unsigned char)s[i];
+                            if (in_lin) {
+                                if (c == '\n') { in_lin = false; at_bol = true; finish_def(); }
+                                ++i; continue;
+                            }
+                            if (in_blk) {
+                                if (c == '*' && i + 1 < n && s[i + 1] == '/') { in_blk = false; i += 2; continue; }
+                                if (c == '\n') { at_bol = true; }
+                                ++i; continue;
+                            }
+                            if (in_str) {
+                                if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                                if (c == '"' || c == '\n') { in_str = false; if (c == '\n') { at_bol = true; finish_def(); } }
+                                ++i; continue;
+                            }
+                            if (in_chr) {
+                                if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                                if (c == '\'' || c == '\n') { in_chr = false; if (c == '\n') { at_bol = true; finish_def(); } }
+                                ++i; continue;
+                            }
+                            if (c == '\\') {
+                                size_t k = i + 1;
+                                while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r')) ++k;
+                                if (k < n && s[k] == '\n') { i = k + 1; continue; }
+                            }
+                            if (c == '/' && i + 1 < n && s[i + 1] == '/') { in_lin = true; i += 2; continue; }
+                            if (c == '/' && i + 1 < n && s[i + 1] == '*') { in_blk = true; i += 2; continue; }
+                            if (c == '"') { in_str = true; at_bol = false; ++i; continue; }
+                            if (c == '\'') { in_chr = true; at_bol = false; ++i; continue; }
+                            if (c == '\n') { at_bol = true; finish_def(); ++i; continue; }
+                            if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { ++i; continue; }
+                            if (at_bol && c == '#') {
+                                at_bol = false;
+                                size_t j = i + 1;
+                                skip_dir_ws(s, n, j);
+                                size_t ds = j;
+                                while (j < n && is_id((unsigned char)s[j])) ++j;
+                                size_t dl = j - ds;
+                                if (dl == 6 && memcmp(s + ds, "define", 6) == 0) {
+                                    in_def = true; def_tainted = false;
+                                    skip_dir_ws(s, n, j);
+                                    size_t ms = j;
+                                    while (j < n && is_id((unsigned char)s[j])) ++j;
+                                    def_name.assign(s + ms, j - ms);
+                                    if (def_name.empty()) {
+                                        if (getenv("GPUCC_TRACE"))
+                                            fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P2-malformed-def %s)\n",
+                                                    paths_buf.c_str() + files[fid].path_off);
+                                        safe_late.store(false, std::memory_order_relaxed);
+                                        return;
+                                    }
+                                } else if ((dl == 7 && memcmp(s + ds, "include", 7) == 0) ||
+                                           (dl == 12 && memcmp(s + ds, "include_next", 12) == 0)) {
+                                    size_t k = j;
+                                    skip_dir_ws(s, n, k);
+                                    if (k < n && (s[k] == '"' || s[k] == '<')) {
+                                        char close = (s[k] == '"') ? '"' : '>';
+                                        size_t q = k + 1;
+                                        while (q < n && s[q] != '\n' && s[q] != close) ++q;
+                                        j = (q < n && s[q] == close) ? (q + 1) : q;
+                                    }
+                                }
+                                i = j;
+                                continue;
+                            }
+                            at_bol = false;
+                            if (is_id0(c)) {
+                                size_t start = i++;
+                                while (i < n && is_id((unsigned char)s[i])) ++i;
+                                size_t len = i - start;
+                                if (tmask[c]) {
+                                    std::string tok(s + start, len);
+                                    if (tainted_macros.count(tok)) {
+                                        if (in_def) {
+                                            def_tainted = true;
+                                        } else if (is_forced[fid]) {
+                                            if (getenv("GPUCC_TRACE"))
+                                                fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P2-forced %s: %s)\n",
+                                                        paths_buf.c_str() + files[fid].path_off, tok.c_str());
+                                            safe_late.store(false, std::memory_order_relaxed);
+                                            return;
+                                        } else if (round == 0) {
+                                            // Heuristic PCH anchor hint (1-hop wrappers only so dead #ifdef
+                                            // multi-hop wrappers like alloc_hooks->kmalloc don't ban core headers;
+                                            // exact soundness is enforced dynamically in gpu_build_multi_pch).
+                                            hdr_expands_priv[fid] = 1;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            ++i;
+                        }
+                        finish_def();
+                        if (!local_tainted.empty()) {
+                            std::lock_guard<std::mutex> lk(taint_mu);
+                            for (auto& m : local_tainted) {
+                                if (!tainted_macros.count(m)) next_tainted.insert(m);
+                            }
+                        }
+                    }, 8);
+                    if (next_tainted.empty()) {
+                        p2_converged = true;
+                        break;
+                    }
+                    for (auto& m : next_tainted) tainted_macros.insert(m);
+                }
+                if (safe_late.load(std::memory_order_relaxed) && !p2_converged) {
+                    if (getenv("GPUCC_TRACE"))
+                        fprintf(stderr, "[TRACE-VFS] input_defs_late=0 (P2-unconverged)\n");
+                    safe_late.store(false, std::memory_order_relaxed);
+                }
+                input_defs_late = safe_late.load(std::memory_order_relaxed);
+                if (getenv("GPUCC_TRACE"))
+                    fprintf(stderr, "[TRACE-VFS] hoisted=%zu priv=%zu tainted=%zu input_defs_late=%d\n",
+                            hoisted_input_defs.size(), priv_names.size(), tainted_macros.size(),
+                            (int)input_defs_late);
+            }
+        }
+
+        if (out_pch_plan) out_pch_plan->hdr_expands_priv = hdr_expands_priv;
+        if (out_pch_plan && max_pchs > 0 && (input_defines.empty() || input_defs_late)) {
+            plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan,
+                           hdr_expands_priv.empty() ? nullptr : &hdr_expands_priv);
+            out_pch_plan->input_def_hashes = input_def_hashes;
+        }
+
+        // Pass 0 decodes these private directives like other VFS content,
+        // including macro classification and mutability for #if folding.
+        // Keep them out of header lookup and dependency tracking.
+        if (!input_defines.empty()) {
+            if (has_any_priv_defs) {
+                input_defs_base = (uint32_t)files.size();
+                for (size_t i = 0; i < tu_file_ids.size(); ++i) {
+                    std::string text;
+                    for (const auto& def : (*active_input_defs)[i]) append_define(text, def);
+                    files[i].input_define_count = (uint32_t)(*active_input_defs)[i].size();
+                    add_virtual_file("<input-define-" + std::to_string(i) + ">", text);
+                }
             }
         }
 
@@ -2108,6 +2751,7 @@ struct HostVfsBuilder {
         out_vfs.num_inc_dirs = (uint32_t)inc_dirs.size();
         out_vfs.error_date_time = error_date_time;
         out_vfs.macro_end_line = macro_end_line;
+        out_vfs.input_defs_late = input_defs_late;
         out_vfs.predefs_len  = (uint32_t)predefs.size();
         out_vfs.input_defs_base = input_defs_base;
 
@@ -2258,6 +2902,23 @@ struct HostVfsBuilder {
 
         mix_str(env_key);
         mix_str(predefs);
+        mix_u64(input_defs_late ? 1ULL : 0ULL);
+        mix_u64((uint64_t)plan.input_def_hashes.size());
+        for (uint64_t dh : plan.input_def_hashes) mix_u64(dh);
+        // Mix all non-root hdr_expands_priv paths so Daemon Tier-2 invalidates if any header's taint changes!
+        {
+            std::vector<std::string> priv_paths;
+            size_t first_hdr = plan.tu_pch_id.size();
+            size_t lim = (plan.hdr_expands_priv.size() < nf) ? plan.hdr_expands_priv.size() : nf;
+            for (size_t fid = first_hdr; fid < lim; ++fid) {
+                if (plan.hdr_expands_priv[fid] && payloads[fid].virt_bytes.empty()) {
+                    priv_paths.emplace_back(paths_buf.data() + files[fid].path_off, files[fid].path_len);
+                }
+            }
+            std::sort(priv_paths.begin(), priv_paths.end());
+            mix_u64((uint64_t)priv_paths.size());
+            for (const auto& pp : priv_paths) mix_str(pp);
+        }
         // Include inc_dirs directory mtimes so adding a shadowing header invalidates PCH too!
         mix_u64((uint64_t)inc_dirs.size());
         for (const auto& d : inc_dirs) {
@@ -2273,6 +2934,7 @@ struct HostVfsBuilder {
         std::vector<uint8_t> vis(nf, 0);
         std::vector<int32_t> stk;
         std::vector<int32_t> closure;
+        bool pch_has_comp_inc = false;
         for (uint32_t k = 0; k < K; k++) {
             std::fill(vis.begin(), vis.end(), 0);
             stk.clear();
@@ -2295,6 +2957,7 @@ struct HostVfsBuilder {
                 if (u < 0 || (size_t)u >= nf || vis[u]) continue;
                 vis[u] = 1;
                 closure.push_back(u);
+                if ((size_t)u < hdr_has_comp_inc.size() && hdr_has_comp_inc[u]) pch_has_comp_inc = true;
                 for (int32_t v : file_direct_incs[u]) {
                     if (v >= 0 && (size_t)v < nf && !vis[v]) stk.push_back(v);
                 }
@@ -2307,6 +2970,35 @@ struct HostVfsBuilder {
             });
             mix_u64((uint64_t)closure.size());
             for (int32_t fid : closure) {
+                std::string fp(paths_buf.data() + files[fid].path_off, files[fid].path_len);
+                mix_str(fp);
+                if (payloads[fid].cached) {
+                    const auto& cf = *payloads[fid].cached;
+                    mix_u64((uint64_t)cf.st_dev);
+                    mix_u64((uint64_t)cf.st_ino);
+                    mix_u64((uint64_t)cf.st_size);
+                    mix_u64((uint64_t)cf.mtime_sec);
+                    mix_u64((uint64_t)cf.mtime_nsec);
+                } else {
+                    mix_u64(files[fid].data_len);
+                }
+            }
+        }
+        // If any PCH closure contains a computed #include, mix all non-root header stats so
+        // editing a dynamically included header invalidates Daemon Tier-2 PCH reuse.
+        if (pch_has_comp_inc) {
+            std::vector<size_t> all_hdrs;
+            size_t first_hdr = plan.tu_pch_id.size();
+            for (size_t fid = first_hdr; fid < nf; ++fid) {
+                if (payloads[fid].virt_bytes.empty()) all_hdrs.push_back(fid);
+            }
+            std::sort(all_hdrs.begin(), all_hdrs.end(), [&](size_t a, size_t b) {
+                std::string_view sa(paths_buf.data() + files[a].path_off, files[a].path_len);
+                std::string_view sb(paths_buf.data() + files[b].path_off, files[b].path_len);
+                return sa < sb;
+            });
+            mix_u64((uint64_t)all_hdrs.size());
+            for (size_t fid : all_hdrs) {
                 std::string fp(paths_buf.data() + files[fid].path_off, files[fid].path_len);
                 mix_str(fp);
                 if (payloads[fid].cached) {

@@ -1197,14 +1197,15 @@ static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
     uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap, TokenStreamSoA ts, const TuDesc* tus,
-    const unsigned* source_uses)
+    const unsigned* source_uses, const uint8_t* icf_has_dup = nullptr)
 {
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j>=count) return;
     FuncJob& job = jobs[j];
     job.code_len = job.reloc_count = job.bug_head = job.jump_head = 0;
     const TuEnv& env = envs[job.tu_id];
-    if (job.func_flags & (16u|64u)) {
+    if (job.func_flags & 512u) return; // FJ_ICF_DUP: receives code/reloc from canonical in k_icf_scatter_code
+    if (((job.func_flags & 16u) && !(job.func_flags & 1024u)) || (job.func_flags & 64u)) {
         job.warnings=0;
         if ((env.warnings.enabled & AW_UNUSED_FUNCTION) && (job.func_flags & 16u) &&
             !(job.func_flags & (1u|32u|64u)) && job.sym_id<env.max_syms &&
@@ -1309,6 +1310,7 @@ static __global__ void k_arch_d_lower_a64(
     // The non-PIC kernel model binds definitions locally. Only this
     // model can substitute a same-TU body for a direct call here.
     bool guarded = !a.error && !simple && !sibling &&
+        !(icf_has_dup && icf_has_dup[j]) &&
         (env.compile_flags & CF_A64_OPT) && (env.compile_flags & CF_KERNEL_MODEL) &&
         !(env.compile_flags & (CF_A64_PIC | CF_A64_UNWIND | CF_A64_DWARF4)) &&
         ratio.match(env,ts,tus[job.tu_id],jobs,count,meta,ir,j);

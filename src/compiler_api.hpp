@@ -125,13 +125,25 @@ struct CompiledObjResult {
 };
 
 struct GpuPchContext {
-    uint32_t num_pchs      = 0;
-    uint32_t pch_max_jobs  = 0;
-    uint32_t max_pch_syms  = 0;
+    uint32_t num_pchs          = 0;
+    uint32_t pch_max_jobs      = 0;
+    uint32_t max_pch_syms      = 0;
+    uint32_t max_pch_types     = 0;
+    uint32_t max_pch_fields    = 0;
+    uint32_t max_pch_params    = 0;
+    uint32_t max_pch_rodata    = 0;
+    uint32_t max_pch_data      = 0;
+    uint32_t max_pch_drelocs   = 0;
+    uint32_t max_pch_synth     = 0;
+    uint32_t max_pch_csecs     = 0;
+    uint32_t max_pch_cdata     = 0;
+    uint32_t max_pch_asmtxt    = 0;
+    uint32_t max_pch_jobs_used = 0;
     TokenStreamSoA pch_ts{};
     void*    d_pch_envs    = nullptr; // TuEnv[num_pchs]
     void*    d_pch_raw_jobs = nullptr; // FuncJob[num_pchs * pch_max_jobs]
     uint32_t* d_pch_fcnt   = nullptr; // uint32_t[num_pchs]
+    std::vector<uint8_t> bad_pchs;    // 1 if PCH k leaked private input-defines or hit capacity
     // Owned backing slabs freed by gpu_release_multi_pch
     void*    d_slab_types  = nullptr;
     void*    d_slab_fields = nullptr;
@@ -166,11 +178,14 @@ bool gpu_run_frontend(
     FrontendLanguage language = FrontendLanguage::C, bool short_wchar = false,
     const std::vector<uint32_t>& rust_cfg = {});
 
-void gpu_run_frontend_pchs(
+bool gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
-    double& out_ms);
+    double& out_ms,
+    std::vector<uint32_t>* dependencies = nullptr,
+    const std::vector<uint64_t>* priv_hashes = nullptr,
+    std::vector<uint8_t>* out_pch_leaked = nullptr);
 
 void gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,
@@ -203,7 +218,9 @@ void gpu_build_multi_pch(
     const std::vector<int32_t>& synth_pch_fids,
     uint64_t compile_flags,
     GpuPchContext& out_pch,
-    double& out_ms);
+    double& out_ms,
+    const std::vector<uint64_t>& input_def_hashes = {},
+    const std::vector<uint8_t>& hdr_expands_priv = {});
 
 void gpu_release_multi_pch(GpuPchContext& pch);
 

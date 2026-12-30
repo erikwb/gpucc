@@ -186,6 +186,7 @@ struct SymRec {
     uint8_t  is_tls : 1;
     uint8_t  used_object : 1; // explicit used attribute, independent of volatile
     uint8_t  explicit_section : 1; // section(".data") also uses the initializer arena
+    uint8_t  inline_tu_mut : 1; // is_inline_asm 1/4 helper mutates TU rodata/data/syms
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)

@@ -226,7 +226,7 @@ struct ParFuncDesc {
     uint8_t  mode;
     uint8_t  has_outer_loop;
     uint8_t  has_const_local;
-    uint8_t  pad0;
+    uint8_t  skel_needs_guard;
     uint32_t split_lbrace;
     uint32_t split_rbrace;
     uint32_t seq_start_tok;
@@ -7862,7 +7862,7 @@ struct FuncCompilerT {
                     int64_t l_kval = 0;
                     // Local explicit register variable: `register unsigned long __val_gu asm("%rdx");` (get_user/put_user!)
                     if ((dflags & SF_REGISTER) && dattr.asm_len > 0) {
-                        const char* rn = tu_str_ptr(*env, cur.src, dattr.asm_off);
+                        const char* rn = tu_str_ptr(*env, cur.src, tag_cur_off(dattr.asm_off));
                         uint32_t rl = dattr.asm_len;
                         if (rl > 0 && rn[0] == '%') { rn++; rl--; }
                         int8_t rr = -1;
@@ -12033,6 +12033,7 @@ struct FuncCompilerT {
                     par_desc->skel_epi_pos    = epi_from_d;
                     par_desc->skel_cont_pos   = cont_from_d;
                     par_desc->skel_brk_pos    = brk_from_d;
+                    par_desc->skel_needs_guard = needs_guard ? 1u : 0u;
                     par_desc->skel_num_labels = num_labels;
                     for (uint32_t l = 0; l < num_labels; l++) par_desc->skel_labels[l] = sc->labels[l];
                     uint32_t ug = 0;
@@ -12098,6 +12099,7 @@ struct FuncCompilerT {
         stmt_terminated       = false;
         has_any_const_local   = (pd.has_const_local != 0u);
         has_any_cleanup       = false;
+        needs_guard           = false;
         num_const_locals      = pd.snap_num_const_locals;
         const_local_gen       = 1;
         last_inval_gen        = 0;
@@ -12245,7 +12247,7 @@ struct FuncCompilerT {
         res.num_labels  = num_labels;
         res.num_gotos   = ug;
         res.err_code    = 0;
-        res.ended_dead  = ended_dead ? 1u : 0u;
+        res.ended_dead  = (ended_dead ? 1u : 0u) | (needs_guard ? 2u : 0u);
         for (uint32_t i = 0; i < nc; i++) res.cases[i] = sc->cases[i];
         for (uint32_t i = 0; i < num_breaks; i++) res.break_patches[i] = sc->break_patches[i];
         for (uint32_t i = 0; i < num_conts; i++) res.cont_patches[i] = sc->cont_patches[i];

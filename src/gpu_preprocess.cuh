@@ -234,15 +234,45 @@ struct PpDepLog {
     uint16_t htab[512]; // open-addressed O(1) index into hash[] (0xFFFF = empty)
     uint32_t cnt;
     bool     overflow;
+    const uint64_t* priv_hashes;
+    uint32_t*       pch_leaked;
+    uint32_t        num_priv_hashes;
+    bool            priv_only;
 
     __device__ __forceinline__ void reset() {
         cnt = 0;
         overflow = false;
+        priv_hashes = nullptr;
+        pch_leaked = nullptr;
+        num_priv_hashes = 0;
+        priv_only = false;
         uint32_t* p32 = (uint32_t*)htab;
         for (uint32_t i = 0; i < 256; i++) p32[i] = 0xFFFFFFFFu;
     }
 
+    __device__ __forceinline__ void reset_priv(const uint64_t* ph, uint32_t nph, uint32_t* leaked) {
+        cnt = 0;
+        overflow = false;
+        priv_hashes = ph;
+        pch_leaked = leaked;
+        num_priv_hashes = nph;
+        priv_only = true;
+    }
+
+    __device__ __forceinline__ void fail_priv_closed() {
+        if (priv_only && pch_leaked) atomicExch(pch_leaked, 1u);
+    }
+
     __device__ __forceinline__ void record(uint64_t h, uint32_t did) {
+        if (priv_hashes) {
+            for (uint32_t k = 0; k < num_priv_hashes; ++k) {
+                if (priv_hashes[k] == h) {
+                    if (pch_leaked) atomicExch(pch_leaked, 1u);
+                    break;
+                }
+            }
+            if (priv_only) return;
+        }
         if (overflow) return;
         uint32_t slot = (uint32_t)(h ^ (h >> 17)) & 511u;
         for (uint32_t p = 0; p < 512u; p++) {
@@ -1375,7 +1405,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
     if (want > 196608u) want = 196608u;
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
     char* sub_buf = scr.alloc(want, sub_cap);
-    if (sub_cap < 16) { scr.restore(smark); return; }
+    if (sub_cap < 16) { if (ctx.deps) ctx.deps->fail_priv_closed(); scr.restore(smark); return; }
     PpOutBuf sub{sub_buf, sub_cap - 1, 0, false, true};
 
     bool has_hash = (m.flags & VMD_HAS_HASH) != 0;
@@ -1764,7 +1794,7 @@ __device__ __noinline__ void pp_expand_buffer(
         if (ctx.hit_mut && *ctx.hit_mut) return;
         if (depth > 18) { if (ctx.hit_mut) *ctx.hit_mut = true; return; }
     }
-    if (depth > 20) { out.puts(in, in_len); return; }
+    if (depth > 20) { if (ctx.deps) ctx.deps->fail_priv_closed(); out.puts(in, in_len); return; }
 
     uint32_t cur_line = line_no;
     // 1-entry identical-call memoization (turns binary-tree RPT_1024 -> RPT_512 -> ... -> RPT_2 from O(N) into O(log N)!)
@@ -2804,7 +2834,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     }
 
     if ((m.flags & VMD_FUNC_NO_RESCAN) && sh.nr_segs && m.nr_seg_cnt > 0) {
-        if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
+        if (parent_sp + 1 >= PP_ITER_MAX_STK) { if (ctx.deps) ctx.deps->fail_priv_closed(); return false; }
         PpIterFrame& nf = stk[parent_sp + 1];
         nf.kind = ITF_NRSEG; nf.pop_act = pop_act; nf.depth = depth; nf.sub_flags = 0;
         nf.cur_line = cur_line; nf.scr_mark = 0; nf.i = 0; nf.in_len = m.nr_seg_cnt;
@@ -2822,7 +2852,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     }
 
     if (m.num_params < 0 && !(m.flags & VMD_HAS_HASH)) {
-        if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
+        if (parent_sp + 1 >= PP_ITER_MAX_STK) { if (ctx.deps) ctx.deps->fail_priv_closed(); return false; }
         uint32_t smark = scr.mark();
         uint32_t hcap = 0;
         int32_t* new_hs = (int32_t*)scr.alloc(PP_MAX_HIDESET * sizeof(int32_t), hcap);
@@ -2855,7 +2885,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
         return true;
     }
 
-    if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
+    if (parent_sp + 1 >= PP_ITER_MAX_STK) { if (ctx.deps) ctx.deps->fail_priv_closed(); return false; }
     uint32_t smark = scr.mark();
     uint32_t arg_bytes = 0;
     if (use_inline_1p) arg_bytes = s_alen0;
@@ -2866,7 +2896,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
     uint32_t sub_cap = 0;
     char* sub_buf = scr.alloc(want, sub_cap);
-    if (sub_cap < 16u) { ctx.incomplete = true; scr.restore(smark); return false; }
+    if (sub_cap < 16u) { ctx.incomplete = true; if (ctx.deps) ctx.deps->fail_priv_closed(); scr.restore(smark); return false; }
 
     PpIterFrame& sf = stk[parent_sp + 1];
     sf.kind      = ITF_SUBST;
@@ -3580,6 +3610,7 @@ __device__ __forceinline__ void pp_expand_iter(
             PpOutBuf out = f.out;
             uint32_t cur_line = f.cur_line;
             if (f.depth > 20u) {
+                if (ctx.deps) ctx.deps->fail_priv_closed();
                 pp_out_puts_fast(out, f.in + f.i, f.in_len - f.i);
                 f.i = f.in_len;
             }
@@ -3829,6 +3860,8 @@ __device__ __forceinline__ void pp_expand_iter(
                             cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                             cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
                             sp++; pushed = true; break;
+                        } else if (ctx.deps) {
+                            ctx.deps->fail_priv_closed();
                         }
                     }
                 }
@@ -4047,6 +4080,8 @@ __device__ __forceinline__ void pp_expand_iter(
                                     cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                                     cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
                                     sp++; pushed = true; break;
+                                } else if (ctx.deps) {
+                                    ctx.deps->fail_priv_closed();
                                 }
                             }
                         }
@@ -5574,10 +5609,11 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     PpTuState& st, uint32_t directive, const PpVfsShared& sh, const GpuVfs& vfs,
     int32_t file_id, uint32_t line_no,
     const char* expr, uint32_t expr_len, PpScratch& scr,
-    uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr)
+    uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr,
+    PpDepLog* priv_log = nullptr, const uint32_t* gbloom = nullptr)
 {
     // Zero-stack 0-alloc ultra-fast path for `#if IDENT` / `#if !IDENT` (~35% of #ifs in SQLite/FFmpeg/zlib!)
-    {
+    if (!priv_log) {
         uint32_t p = 0, e = expr_len;
         while (p < e && is_space_ch((unsigned char)expr[p])) p++;
         while (e > p && is_space_ch((unsigned char)expr[e - 1])) e--;
@@ -5620,7 +5656,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     // Direct non-recursive, zero-alloc macro-aware evaluation (handles 99%+ of #if/#elif with ZERO recursion!)
     int64_t fast_val = 0;
     bool undefined=false;
-    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, fast_val, undefined)) {
+    if (!priv_log && pp_eval_if_iterative(&st, &sh, expr, expr_len, fast_val, undefined)) {
         if (undefined && !st.undef_dir) st.undef_dir=directive;
         if (p_dir_cnt) (*p_dir_cnt)++;
         return fast_val;
@@ -5631,8 +5667,9 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     uint32_t cap = 0;
     char* exp_buf = scr.alloc(4096, cap);
     PpOutBuf out{exp_buf, (cap > 0) ? (cap - 1) : 0, 0, false};
-    PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
+    PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, priv_log, gbloom, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
+    if (priv_log && (cap < 2 || out.overflow)) priv_log->fail_priv_closed();
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
     undefined=false;
@@ -7224,8 +7261,22 @@ __device__ __noinline__ void run_pp_skeleton_one(
     uint32_t* d_p1_prof = nullptr,
     PpP1HdrCache p1h = {},
     int64_t* s_if_vals = nullptr,
-    PpIfFbCache iffb = {})
+    PpIfFbCache iffb = {},
+    const uint64_t* d_priv_hashes = nullptr,
+    uint32_t num_priv_hashes = 0u,
+    uint32_t* d_pch_leaked_tu = nullptr)
 {
+    PpDepLog* priv_log = nullptr;
+    if (d_priv_hashes && num_priv_hashes > 0u && d_pch_leaked_tu) {
+        uint32_t plcap = 0u;
+        char* plptr = scr.alloc((uint32_t)((sizeof(PpDepLog) + 7u) & ~7u), plcap);
+        if (plcap >= sizeof(PpDepLog)) {
+            priv_log = (PpDepLog*)plptr;
+            priv_log->reset_priv(d_priv_hashes, num_priv_hashes, d_pch_leaked_tu);
+        } else {
+            atomicExch(d_pch_leaked_tu, 1u);
+        }
+    }
     uint32_t nchunks = 0;
     uint64_t t_tu0 = d_p1_prof ? clock64() : 0ULL;
     uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0, t_if_fb = 0;
@@ -7292,7 +7343,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
         uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
         bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-        if (is_hdr && !vfs.input_defs_base && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+        if (is_hdr && !(vfs.input_defs_base && !vfs.input_defs_late) && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
         emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
     };
 
@@ -7503,12 +7554,14 @@ __device__ __noinline__ void run_pp_skeleton_one(
             emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
         }
         push_file(root_fid);
-        if (vfs.input_defs_base)
+        if (vfs.input_defs_base && root_fid >= 0 && (uint32_t)root_fid < vfs.input_defs_base &&
+            vfs.d_files[root_fid].input_define_count > 0)
             pp_install_input_defines(vfs, sh, st, root_fid, d_dirs, d_fdir_start, d_fdir_end);
     }
-    // With per-input definitions even a shared forced header can expand
+    // With eager per-input definitions even a shared forced header can expand
     // differently. Delay it until each TU has its own macro environment.
-    if (is_template_build != bool(vfs.input_defs_base)) {
+    // When input_defs_late is proven safe, keep forced headers in the shared template/PCH.
+    if (is_template_build != (bool(vfs.input_defs_base) && !vfs.input_defs_late)) {
         for (int fi = (int)vfs.num_force_inc - 1; fi >= 0; fi--) {
             if (vfs.force_inc_fids[fi] >= 0) push_file(vfs.force_inc_fids[fi]);
         }
@@ -7638,6 +7691,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (dk == DIR_DEFINE) {
             uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
             if (dir.macro_def_id != UINT32_MAX) {
+                if (priv_log) priv_log->record(dir.arg_hash, UINT32_MAX);
                 pp_install_macro_def(st, sh, dir.macro_def_id, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
@@ -7649,6 +7703,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (dk == DIR_UNDEF) {
             uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
             if (dir.arg_len > 0) {
+                if (priv_log) priv_log->record(dir.arg_hash, UINT32_MAX);
                 pp_undef_macro(st, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_had_undef = true;
@@ -7681,8 +7736,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
                 uint32_t k = 0; while (k < cln && is_space_ch((unsigned char)cl[k])) k++;
                 PpOutBuf ob{exp_inc, cap2 > 0 ? (cap2 - 1) : 0, 0, false};
-                PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, fr.file_id, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
+                PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, priv_log, iffb.global_bloom, nullptr, nullptr, fr.file_id, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
                 pp_expand_buffer<false>(ectx, line_start_no, cl + k, cln - k, ob, nullptr, 0, 0);
+                if (priv_log && (cap < rlen + 1u || cap2 < 2u || ob.overflow)) priv_log->fail_priv_closed();
                 uint32_t inc_l = (ob.len < cap2) ? ob.len : (cap2 > 0 ? cap2 - 1 : 0);
                 uint32_t z = 0; while (z < inc_l && is_space_ch((unsigned char)exp_inc[z])) z++;
                 const char* inc_s = exp_inc + z; inc_l -= z;
@@ -7774,6 +7830,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 } else if (bk == DIR_IF_0 || bk == DIR_ELIF_0) {
                     cond = false;
                 } else if (bk == DIR_IFDEF || bk == DIR_IFNDEF) {
+                    if (priv_log && bd.arg_len > 0) priv_log->record(bd.arg_hash, UINT32_MAX);
                     int32_t mid = (bd.arg_len > 0)
                                   ? pp_bc_lookup_global(st, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
                     cond = (bk == DIR_IFDEF) ? (mid >= 0) : (mid < 0);
@@ -7798,7 +7855,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint64_t* p_fk = d_p1_prof ? &t_if_fb  : nullptr;
                     uint64_t prev_fk = t_if_fb;
                     int64_t bc_val = 0;
-                    if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
+                    if (!priv_log && sh.if_bc && bd.macro_def_id != UINT32_MAX &&
                         pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals, b_idx+1)) {
                         cond = (bc_val != 0);
                         if (p_dc) (*p_dc)++;
@@ -7824,13 +7881,25 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                             rec_push_dep(bi.val, UINT32_MAX);
                                         }
                                     } else if (bi.op == IBC_CALL_GNUC_PRQ) {
-                                        // __GNUC__ / __GNUC_MINOR__ / __GNUC_PREREQ are constant in glibc/Linux headers, still verify!
-                                        if (if_fc.mid_gnuc >= 0 && st.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
-                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc].def_id].name_hash, st.macros[if_fc.mid_gnuc].def_id);
-                                        if (if_fc.mid_gnuc_minor >= 0 && st.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
-                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_minor].def_id].name_hash, st.macros[if_fc.mid_gnuc_minor].def_id);
+                                        // Record __GNUC_PREREQ, __GNUC__, and __GNUC_MINOR__ (fail closed if absent).
+                                        if (if_fc.mid_gnuc_prereq < 0 || if_fc.mid_gnuc < 0 || if_fc.mid_gnuc_minor < 0) {
+                                            rec_ok = false;
+                                        } else {
+                                            if (st.macros[if_fc.mid_gnuc_prereq].def_epoch <= rec_entry_epoch)
+                                                rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_prereq].def_id].name_hash, st.macros[if_fc.mid_gnuc_prereq].def_id);
+                                            if (st.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
+                                                rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc].def_id].name_hash, st.macros[if_fc.mid_gnuc].def_id);
+                                            if (st.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
+                                                rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_minor].def_id].name_hash, st.macros[if_fc.mid_gnuc_minor].def_id);
+                                        }
                                     } else if (bi.op == IBC_CALL_KCFG) {
                                         uint64_t h_mod = bc[++q].val;
+                                        int32_t cmid = (bi.flags >= 1u && bi.flags <= 4u) ? if_fc.mid_kcfg[bi.flags - 1u] : -1;
+                                        if (cmid < 0) {
+                                            rec_ok = false;
+                                        } else if (st.macros[cmid].def_epoch <= rec_entry_epoch) {
+                                            rec_push_dep(sh.defs[st.macros[cmid].def_id].name_hash, st.macros[cmid].def_id);
+                                        }
                                         int32_t m1 = pp_bc_lookup_global(st, sh, vfs.d_data + bi.aux, bi.len, bi.val);
                                         if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
                                         else rec_push_dep(bi.val, UINT32_MAX);
@@ -7839,6 +7908,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                         else rec_push_dep(h_mod, UINT32_MAX);
                                         if (bi.flags == IFK_IS_REACHABLE) rec_ok = false;
                                     } else if (bi.op == IBC_CALL_PFX_PASTE) {
+                                        if (if_fc.mid_glibc_use < 0) {
+                                            rec_ok = false;
+                                        } else if (st.macros[if_fc.mid_glibc_use].def_epoch <= rec_entry_epoch) {
+                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_glibc_use].def_id].name_hash, st.macros[if_fc.mid_glibc_use].def_id);
+                                        }
                                         int32_t m1 = pp_bc_lookup_joined(st, sh, vfs.d_data + bi.aux, bi.len, bi.val, true);
                                         if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
                                         else rec_push_dep(bi.val, UINT32_MAX);
@@ -7850,7 +7924,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
                         if (rec_this_if) rec_ok = false;
                         // Clean single-line #if/#elif (no comments, no \\\n): ZERO scr.alloc, ZERO pp_strip_comments_and_splice!
                         int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
-                                                     vfs.d_data + bd.arg_off, bd.arg_len, scr, p_dc, p_fc, p_fk);
+                                                     vfs.d_data + bd.arg_off, bd.arg_len, scr, p_dc, p_fc, p_fk,
+                                                     priv_log, iffb.global_bloom);
                         cond = (ev != 0);
                         if (!is_template_build && iffb.state) {
                             bool already = false;
@@ -7881,7 +7956,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                         char* cl = scr.alloc(rlen + 32, cap);
                         uint32_t cln = 0;
                         pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
-                        int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, p_dc, p_fc, p_fk);
+                        int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, p_dc, p_fc, p_fk, priv_log, iffb.global_bloom);
                         cond = (ev != 0);
                         if (!is_template_build && iffb.state) {
                             bool already = false;
@@ -8835,12 +8910,24 @@ __device__ __noinline__ void pp_rec_if_bc_deps_ni(
                     pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[mid].def_id);
             } else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
         } else if (bi.op == IBC_CALL_GNUC_PRQ) {
-            if (if_fc.mid_gnuc >= 0 && lst.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
-                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc].def_id].name_hash, lst.macros[if_fc.mid_gnuc].def_id);
-            if (if_fc.mid_gnuc_minor >= 0 && lst.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
-                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_minor].def_id].name_hash, lst.macros[if_fc.mid_gnuc_minor].def_id);
+            if (if_fc.mid_gnuc_prereq < 0 || if_fc.mid_gnuc < 0 || if_fc.mid_gnuc_minor < 0) {
+                rec_ok = false;
+            } else {
+                if (lst.macros[if_fc.mid_gnuc_prereq].def_epoch <= rec_entry_epoch)
+                    pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_prereq].def_id].name_hash, lst.macros[if_fc.mid_gnuc_prereq].def_id);
+                if (lst.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
+                    pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc].def_id].name_hash, lst.macros[if_fc.mid_gnuc].def_id);
+                if (lst.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
+                    pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_minor].def_id].name_hash, lst.macros[if_fc.mid_gnuc_minor].def_id);
+            }
         } else if (bi.op == IBC_CALL_KCFG) {
             uint64_t h_mod = bc[++q].val;
+            int32_t cmid = (bi.flags >= 1u && bi.flags <= 4u) ? if_fc.mid_kcfg[bi.flags - 1u] : -1;
+            if (cmid < 0) {
+                rec_ok = false;
+            } else if (lst.macros[cmid].def_epoch <= rec_entry_epoch) {
+                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[cmid].def_id].name_hash, lst.macros[cmid].def_id);
+            }
             int32_t m1 = pp_bc_lookup_global(lst, sh, vfs_data + bi.aux, bi.len, bi.val);
             if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }
             else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
@@ -8849,6 +8936,11 @@ __device__ __noinline__ void pp_rec_if_bc_deps_ni(
             else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, h_mod, UINT32_MAX);
             if (bi.flags == IFK_IS_REACHABLE) rec_ok = false;
         } else if (bi.op == IBC_CALL_PFX_PASTE) {
+            if (if_fc.mid_glibc_use < 0) {
+                rec_ok = false;
+            } else if (lst.macros[if_fc.mid_glibc_use].def_epoch <= rec_entry_epoch) {
+                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_glibc_use].def_id].name_hash, lst.macros[if_fc.mid_glibc_use].def_id);
+            }
             int32_t m1 = pp_bc_lookup_joined(lst, sh, vfs_data + bi.aux, bi.len, bi.val, true);
             if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }
             else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
@@ -9114,7 +9206,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             {
                 uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
                 bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-                if (is_hdr && !vfs.input_defs_base && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+                if (is_hdr && !(vfs.input_defs_base && !vfs.input_defs_late) && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
             }
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
@@ -9198,8 +9290,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             bool skip_tmpl = (d_tu_pch_id && d_tu_pch_id[tu] >= 0);
             if (!skip_tmpl && sh.tmpl_pp_len > 0) emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
             push_file_scalar(root_fid);
-            if (vfs.input_defs_base) {
+            if (vfs.input_defs_base && root_fid >= 0 && (uint32_t)root_fid < vfs.input_defs_base &&
+                vfs.d_files[root_fid].input_define_count > 0) {
                 pp_install_input_defines(vfs, sh, lst, root_fid, d_dirs, d_fdir_start, d_fdir_end);
+            }
+            if (vfs.input_defs_base && !vfs.input_defs_late) {
                 for (int fi = (int)vfs.num_force_inc - 1; fi >= 0; fi--) {
                     if (vfs.force_inc_fids[fi] >= 0) push_file_scalar(vfs.force_inc_fids[fi]);
                 }
@@ -9923,7 +10018,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     uint32_t once_words = 0u,
     PpIfFbCache iffb = {},
     const uint32_t* __restrict__ d_tu_list = nullptr,
-    uint32_t* included = nullptr)
+    uint32_t* included = nullptr,
+    const uint64_t* __restrict__ d_priv_hashes = nullptr,
+    uint32_t num_priv_hashes = 0u,
+    uint32_t* __restrict__ d_pch_leaked = nullptr)
 {
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
@@ -9978,7 +10076,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
                                 nullptr, 0,
                                 d_chunks + (size_t)tu * max_chunks_per_tu, max_chunks_per_tu, nc,
                                 inc_stk, if_endif_stk, included ? included + (size_t)tu * once_words : nullptr,
-                                skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb);
+                                skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb,
+                                d_priv_hashes, num_priv_hashes, d_pch_leaked ? (d_pch_leaked + tu) : nullptr);
             d_tu_chunk_counts[tu]   = nc;
             d_states[tu].num_macros = lst.num_macros;
             d_states[tu].epoch      = lst.epoch;
@@ -10790,6 +10889,11 @@ __global__ void k_vfs_giant_tile_scan(
     bool my_raw = (s_t >= e_t) || (entry_st == S_CODE);
     uint8_t st = entry_st;
     uint32_t p = s_t;
+    // Skip trailing continuation bytes of an identifier that started before s_t
+    // (the preceding slice/tile extends its identifier hash past e_t up to gm.ge).
+    if (s_t > gm.gs && st == S_CODE && p < e_t && is_ident_cont_ch((unsigned char)data[s_t - 1u])) {
+        while (p < e_t && is_ident_cont_ch((unsigned char)data[p])) p++;
+    }
     while (p < e_t) {
         unsigned char ch = (unsigned char)data[p];
         if (st == S_CODE) {
@@ -10801,7 +10905,7 @@ __global__ void k_vfs_giant_tile_scan(
                 uint64_t h = 14695981039346656037ULL;
                 h ^= ch; h *= 1099511628211ULL;
                 uint32_t j = p + 1u;
-                while (j < e_t && is_ident_cont_ch((unsigned char)data[j])) {
+                while (j < gm.ge && is_ident_cont_ch((unsigned char)data[j])) {
                     h ^= (unsigned char)data[j++]; h *= 1099511628211ULL;
                 }
                 if (my_raw && (pp_is_special_builtin(data + p, j - p) ||
@@ -10809,11 +10913,11 @@ __global__ void k_vfs_giant_tile_scan(
                     my_raw = false;
                 }
                 if (!my_heavy && d_hbloom && bloom_test_ldg(d_hbloom, PP_HBLOOM_MASK, h)) my_heavy = true;
-                p = j; continue;
+                p = (j < e_t) ? j : e_t; continue;
             }
             p++; continue;
         }
-        if (ch == '\\' && p + 1u < e_t && data[p + 1u] == '\n') my_raw = false;
+        if (ch == '\\' && p + 1u < gm.ge && data[p + 1u] == '\n') my_raw = false;
         st = dfa_apply(dfa_char_trans(ch), st);
         p++;
     }
@@ -10948,6 +11052,11 @@ __global__ void k_vfs_giant_tile_split(
         bool cur_h = false;
         char last_non_ws = init_non_ws;
         uint32_t p = s_t;
+        if (s_t > gm.gs && st == S_CODE && p < e_t && is_ident_cont_ch((unsigned char)data[s_t - 1u])) {
+            while (p < e_t && is_ident_cont_ch((unsigned char)data[p])) {
+                last_non_ws = data[p++];
+            }
+        }
         while (p < e_t) {
             unsigned char ch = (unsigned char)data[p];
             if (st == S_CODE) {
@@ -10957,12 +11066,13 @@ __global__ void k_vfs_giant_tile_split(
                     uint64_t h = 14695981039346656037ULL;
                     h ^= ch; h *= 1099511628211ULL;
                     uint32_t j = p + 1u;
-                    while (j < e_t && is_ident_cont_ch((unsigned char)data[j])) {
+                    while (j < gm.ge && is_ident_cont_ch((unsigned char)data[j])) {
                         h ^= (unsigned char)data[j++]; h *= 1099511628211ULL;
                     }
                     if (bloom_test_ldg(d_hbloom, PP_HBLOOM_MASK, h)) cur_h = true;
-                    last_non_ws = data[j - 1u];
-                    p = j; continue;
+                    uint32_t jlim = (j < e_t) ? j : e_t;
+                    last_non_ws = data[jlim - 1u];
+                    p = jlim; continue;
                 }
                 if (ch == '\n') {
                     bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
@@ -11360,14 +11470,18 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
     uint64_t* __restrict__ d_chunk_stage_off,
     uint32_t* __restrict__ d_hc_stats,
     PpCallCache* __restrict__ d_ccache_all = nullptr,
-    char* __restrict__ d_cc_text_all = nullptr, PpCounters counters = {})
+    char* __restrict__ d_cc_text_all = nullptr, PpCounters counters = {},
+    const uint64_t* __restrict__ d_priv_hashes = nullptr,
+    uint32_t num_priv_hashes = 0u,
+    uint32_t* __restrict__ d_pch_leaked = nullptr)
 {
     __shared__ PpIterFrame s_stk[PP_ITER_MAX_STK];
     uint32_t wid = blockIdx.x;
     PpScratch scr{d_scratch_all + (size_t)wid * scratch_per_worker, 0, scratch_per_worker};
     char* w_out = d_worker_out_all + (size_t)wid * worker_out_cap;
-    PpCallCache* my_cc = d_ccache_all ? (d_ccache_all + wid) : nullptr;
-    char* my_cc_text = d_cc_text_all ? (d_cc_text_all + (size_t)wid * PP_CCACHE_TEXT_CAP) : nullptr;
+    const bool watch_priv = (d_priv_hashes != nullptr && num_priv_hashes > 0u && d_pch_leaked != nullptr);
+    PpCallCache* my_cc = (!watch_priv && d_ccache_all) ? (d_ccache_all + wid) : nullptr;
+    char* my_cc_text = (!watch_priv && d_cc_text_all) ? (d_cc_text_all + (size_t)wid * PP_CCACHE_TEXT_CAP) : nullptr;
 
     while (true) {
         uint32_t m_idx = atomicAdd(d_next_miss, 1u);
@@ -11447,6 +11561,15 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
                 st_release_u32(hc.state + fill_slot, 3u);
                 claim_fill = false;
             }
+        } else if (watch_priv) {
+            uint32_t lcap = 0;
+            char* lptr = scr.alloc((uint32_t)((sizeof(PpDepLog) + 7u) & ~7u), lcap);
+            if (lcap >= sizeof(PpDepLog)) {
+                dlog = (PpDepLog*)lptr;
+                dlog->reset_priv(d_priv_hashes, num_priv_hashes, d_pch_leaked + c.tu_id);
+            } else {
+                atomicExch(d_pch_leaked + c.tu_id, 1u);
+            }
         }
         const char* in_ptr = vfs.d_data + c.src_off;
         uint32_t    in_len = c.src_len;
@@ -11513,7 +11636,7 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
                 soff = (uint64_t)atomicAdd((unsigned long long*)d_stage_bump, (unsigned long long)((exact + 15u) & ~15u));
                 if (soff + exact <= stage_cap) {
                     scr.restore(exp_mark);
-                    if (dlog) { dlog->cnt = 0; dlog->overflow = false; }
+                    if (dlog && !dlog->priv_only) dlog->reset();
                     ectx.ccache = nullptr;
                     ectx.cc_text = nullptr;
                     ectx.root_out_buf = nullptr;
@@ -11849,6 +11972,7 @@ struct GpuPpCache {
     uint32_t    cached_predefs_len = 0;
     bool        cached_undef = false;
     uint32_t    cached_input_defs_base = 0;
+    bool        cached_input_defs_late = false;
 
     // Pass 0 VFS-wide artifacts (built ONCE per process!)
     uint32_t total_dirs = 0;
@@ -11950,7 +12074,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
     if (C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
         C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap &&
-        C.cached_input_defs_base == vfs.input_defs_base && C.cached_undef == bool(vfs.undef_severity)) {
+        C.cached_input_defs_base == vfs.input_defs_base && C.cached_input_defs_late == vfs.input_defs_late &&
+        C.cached_undef == bool(vfs.undef_severity)) {
         return; // Pass 0 + Template ALREADY CACHED!
     }
     bool tr0 = (getenv("GPUCC_TRACE") != nullptr);
@@ -12320,7 +12445,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     CUDA_CHECK(cudaMemset(d_p1b, 0, sizeof(uint32_t) * 8));
     uint32_t* d_iffbb = C.if_fb_bump.ensure<uint32_t>(4);
     CUDA_CHECK(cudaMemset(d_iffbb, 0, sizeof(uint32_t) * 4));
-    if (!vfs.input_defs_base) {
+    if (!(vfs.input_defs_base && !vfs.input_defs_late)) {
         // Initialize persistent cross-wave content-keyed 2-way open-addressed header cache!
         C.hcache_buckets  = heavy_hdrs ? 131072u : 16384u;
         C.hcache_deps_cap = heavy_hdrs ? 6000000u : 500000u;
@@ -12380,6 +12505,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     C.cached_predefs_len = vfs.predefs_len;
     C.cached_undef = bool(vfs.undef_severity);
     C.cached_input_defs_base = vfs.input_defs_base;
+    C.cached_input_defs_late = vfs.input_defs_late;
 }
 
 // The GNU dialect ignores trigraphs. Scan the original bytes of the
@@ -12414,8 +12540,26 @@ inline bool run_gpu_preprocessor(
     bool save_as_pchs = false,
     const int8_t* d_tu_pch_id = nullptr,
     std::vector<uint32_t>* dependencies = nullptr,
-    uint32_t source_tail = 0)
+    uint32_t source_tail = 0,
+    const std::vector<uint64_t>* priv_hashes = nullptr,
+    std::vector<uint8_t>* out_pch_leaked = nullptr)
 {
+    const bool watch_priv = (save_as_pchs && priv_hashes && !priv_hashes->empty() && out_pch_leaked && num_tus > 0u);
+    uint64_t* d_priv_hashes = nullptr;
+    uint32_t* d_pch_leaked = nullptr;
+    struct PrivGuard {
+        uint64_t*& ph; uint32_t*& pl;
+        ~PrivGuard() { if (ph) cudaFree(ph); if (pl) cudaFree(pl); }
+    } priv_guard{d_priv_hashes, d_pch_leaked};
+    if (watch_priv) {
+        out_pch_leaked->assign(num_tus, 0);
+        CUDA_CHECK(cudaMalloc(&d_priv_hashes, sizeof(uint64_t) * priv_hashes->size()));
+        CUDA_CHECK(cudaMalloc(&d_pch_leaked, sizeof(uint32_t) * num_tus));
+        CUDA_CHECK(cudaMemcpy(d_priv_hashes, priv_hashes->data(), sizeof(uint64_t) * priv_hashes->size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemsetAsync(d_pch_leaked, 0, sizeof(uint32_t) * num_tus));
+    }
+    const uint32_t num_priv_hashes = watch_priv ? (uint32_t)priv_hashes->size() : 0u;
+
     GpuPpCache& C = g_pp_cache;
     C.init_events();
 
@@ -12493,7 +12637,7 @@ inline bool run_gpu_preprocessor(
     };
 
     PpP1HdrCache p1h{
-        (uint32_t*)C.p1_hdr_state.ptr,
+        nullptr,
         (PpP1HdrMeta*)C.p1_hdr_meta.ptr,
         (PpP1Act*)C.p1_hdr_acts.ptr,
         (HdrCacheDep*)C.p1_hdr_deps.ptr,
@@ -12503,7 +12647,7 @@ inline bool run_gpu_preprocessor(
     };
 
     PpIfFbCache iffb{
-        (uint32_t*)C.if_fb_state.ptr,
+        nullptr,
         (PpIfFbMeta*)C.if_fb_meta.ptr,
         (HdrCacheDep*)C.if_fb_deps.ptr,
         (uint32_t*)C.if_fb_bump.ptr,
@@ -12512,7 +12656,7 @@ inline bool run_gpu_preprocessor(
     };
     // Cached header actions and fallback results omit diagnostic events.
     // Isolate private macro environments across TUs, including retries.
-    if (vfs.undef_severity || vfs.input_defs_base) {
+    if (vfs.undef_severity || (vfs.input_defs_base && !vfs.input_defs_late) || watch_priv) {
         p1h.state=nullptr;
         iffb.state=nullptr;
     }
@@ -12538,6 +12682,17 @@ inline bool run_gpu_preprocessor(
             CUDA_CHECK(cudaMemcpyAsync(included + (size_t)i * once_words, C.tmpl_fids.ptr,
                                        once_words * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
     }
+    if (watch_priv) {
+        if (tr && d_fb_diag) { cudaFree(d_fb_diag); d_fb_diag = nullptr; }
+        k_pp_skeleton<<<skel_workers, 32>>>(
+            vfs, sh, d_tus, num_tus, d_cnts + 17, d_states, d_skel_scr, skel_scratch_sz,
+            (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
+            (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
+            (const uint8_t*)C.file_pure_guard.ptr,
+            d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
+            d_p1_prof, p1h, once_words, iffb, nullptr, included,
+            d_priv_hashes, num_priv_hashes, d_pch_leaked);
+    } else {
     k_pp_skeleton_fast<<<skel_workers, 32>>>(
         vfs, sh, d_tus, num_tus, d_cnts + 5, d_states, d_skel_scr, skel_scratch_sz,
         (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
@@ -12580,6 +12735,7 @@ inline bool run_gpu_preprocessor(
             (const uint8_t*)C.file_pure_guard.ptr,
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
             d_p1_prof, p1h, once_words, iffb, d_fb_tus, included);
+    }
     }
     if (vfs.strict_pp) {
         // Inspect final states only, after any fast-path retries. A positive
@@ -12769,7 +12925,7 @@ inline bool run_gpu_preprocessor(
     uint32_t* d_hcb = (uint32_t*)C.hcache_bumps.ptr;
     PpHdrCacheDev hc{
         // A previous daemon request may have populated these buffers.
-        vfs.input_defs_base ? nullptr : (uint32_t*)C.hcache_state.ptr,
+        ((vfs.input_defs_base && !vfs.input_defs_late) || watch_priv) ? nullptr : (uint32_t*)C.hcache_state.ptr,
         (HdrCacheMeta*)C.hcache_meta.ptr,
         (HdrCacheDep*)C.hcache_deps.ptr,
         d_hcb + 1,
@@ -12778,7 +12934,7 @@ inline bool run_gpu_preprocessor(
         d_hcb + 0,
         C.hcache_buf_cap,
         (const uint32_t*)C.global_bloom.ptr,
-        vfs.input_defs_base ? 0u : C.hcache_buckets - 1u
+        ((vfs.input_defs_base && !vfs.input_defs_late) || watch_priv) ? 0u : C.hcache_buckets - 1u
     };
     if (tr) CUDA_CHECK(cudaMemset(d_hcb + 2, 0, sizeof(uint32_t) * 14));
 
@@ -12859,7 +13015,8 @@ inline bool run_gpu_preprocessor(
                 k_pp_expand_misses<<<ew, 1>>>(
                     vfs, sh, hc, d_states, d_flat_chunks, d_feed, tot_m, d_next_m,
                     d_exp_scr, exp_scratch_sz, d_wout, worker_out_cap, d_stage_buf, d_stage_bump, stage_cap,
-                    d_cout_len, d_stage_off, tr ? (d_hcb + 2) : nullptr, d_cc, d_cct, counters);
+                    d_cout_len, d_stage_off, tr ? (d_hcb + 2) : nullptr, d_cc, d_cct, counters,
+                    d_priv_hashes, num_priv_hashes, d_pch_leaked);
             };
 
             if (num_misses > 256u) {
@@ -12959,6 +13116,11 @@ inline bool run_gpu_preprocessor(
     }
     k_pp_fill_tu_offsets<<<(num_tus + 63) / 64, 64>>>(d_tu_coff, d_tu_ccnt, d_cout_off, num_tus, d_tus);
 
+    if (watch_priv) {
+        std::vector<uint32_t> h_leaked(num_tus, 0u);
+        CUDA_CHECK(cudaMemcpy(h_leaked.data(), d_pch_leaked, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
+        for (uint32_t k = 0; k < num_tus; ++k) (*out_pch_leaked)[k] = h_leaked[k] ? 1u : 0u;
+    }
     CUDA_CHECK(cudaEventRecord(C.e1));
     CUDA_CHECK(cudaEventSynchronize(C.e1));
     float ms = 0;
@@ -13088,7 +13250,7 @@ inline void run_gpu_pp_refresh_pch_states(
     };
 
     PpP1HdrCache p1h{
-        (uint32_t*)C.p1_hdr_state.ptr,
+        nullptr,
         (PpP1HdrMeta*)C.p1_hdr_meta.ptr,
         (PpP1Act*)C.p1_hdr_acts.ptr,
         (HdrCacheDep*)C.p1_hdr_deps.ptr,
@@ -13098,7 +13260,7 @@ inline void run_gpu_pp_refresh_pch_states(
     };
 
     PpIfFbCache iffb{
-        (uint32_t*)C.if_fb_state.ptr,
+        nullptr,
         (PpIfFbMeta*)C.if_fb_meta.ptr,
         (HdrCacheDep*)C.if_fb_deps.ptr,
         (uint32_t*)C.if_fb_bump.ptr,

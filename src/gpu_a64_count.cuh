@@ -124,7 +124,8 @@ namespace a64_count {
 // A warp owns one translation unit. Each round reads only summaries
 // published by earlier rounds. Cap propagation at two levels of calls.
 static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* jobs,
-                                IrOp* ir, IrFuncMeta* meta, TokenStreamSoA ts) {
+                                IrOp* ir, IrFuncMeta* meta, TokenStreamSoA ts,
+                                const uint8_t* icf_has_dup = nullptr) {
     __shared__ Summary known[64];
     const TuDesc& tu=tus[blockIdx.x];
     const TuEnv& env=envs[blockIdx.x];
@@ -140,7 +141,8 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
                 const FuncJob& job=jobs[j];
                 IrFuncMeta& fm=meta[j];
                 const TypeRec& ft=env.types[job.type_id];
-                if (!pass && ft.members_count==3 && fm.ir_len>=16 && fm.ir_len<=64 &&
+                bool shared_ir = (job.func_flags & 512u) != 0 || (icf_has_dup && icf_has_dup[j] != 0);
+                if (!pass && !shared_ir && ft.members_count==3 && fm.ir_len>=16 && fm.ir_len<=64 &&
                     a64_subtract::fold(env,ts,tu,jobs,ir,meta,j,false))
                     subtract_helper |= (job.func_flags & 1u)!=0;
                 if (!job.error_code && !(job.func_flags & 256u) && fm.ir_len>=4 && fm.ir_len<=64 &&
@@ -174,7 +176,7 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
                                 for (unsigned k=0; k<available; ++k)
                                     if (known[k].sym==job.sym_id) publish=false;
                                 result={job.sym_id,bits,z.bias,nz};
-                                if (!nz.bias && !nz.negative && z.bias==nz.bits) {
+                                if (!shared_ir && !nz.bias && !nz.negative && z.bias==nz.bits) {
                                     ops[0]={IR_A64_COUNT,nz.bits,(uint8_t)(nz.kind==Trailing),0,bits,0};
                                     fm.ir_len=1;
                                 }
@@ -197,7 +199,8 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
     if (__any_sync(0xffffffffu,subtract_helper)) {
         for (unsigned k=lane;k<tu.func_count;k+=32) {
             unsigned j=tu.func_start+k;
-            if (!(jobs[j].func_flags & 1u) && env.types[jobs[j].type_id].members_count==3)
+            if (!(jobs[j].func_flags & (1u | 512u)) && !(icf_has_dup && icf_has_dup[j]) &&
+                env.types[jobs[j].type_id].members_count==3)
                 a64_subtract::fold(env,ts,tu,jobs,ir,meta,j,true);
         }
         __syncwarp();
@@ -215,6 +218,7 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
             const IrFuncMeta& fm=meta[j];
             const TypeRec& ft=env.types[job.type_id];
             if (!job.error_code && !(job.func_flags & (256u|512u|1024u)) &&
+                !(icf_has_dup && icf_has_dup[j]) &&
                 fm.ir_len>=20 && fm.ir_len<=128 && job.body_end<ts.total_tokens &&
                 job.body_end>job.body_start+1 && ft.members_count==1 && !ft.is_variadic &&
                 env.types[ft.base].kind==TY_U64 &&

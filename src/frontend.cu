@@ -114,17 +114,32 @@ bool gpu_run_frontend(
     return true;
 }
 
-void gpu_run_frontend_pchs(
+bool gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
-    double& out_ms)
+    double& out_ms,
+    std::vector<uint32_t>* dependencies,
+    const std::vector<uint64_t>* priv_hashes,
+    std::vector<uint8_t>* out_pch_leaked)
 {
     double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
-    run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
+    if (!run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr, dependencies, 0, priv_hashes, out_pch_leaked)) {
+        if (dependencies) dependencies->clear();
+        if (out_pch_leaked) out_pch_leaked->clear();
+        pch_ts.total_tokens = 0;
+        out_ms = m_pp;
+        return false;
+    }
+    // pp_chunks / pp_offsets are borrowed from GpuPpCache and may be reallocated
+    // on the first TU wave; PCH token streams never read them.
+    pch_ts.pp_chunks  = nullptr;
+    pch_ts.pp_offsets = nullptr;
+    pch_ts.pp_count   = 0;
     run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok);
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
+    return true;
 }
 
 void gpu_pp_refresh_pch_states(

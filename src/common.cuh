@@ -431,6 +431,7 @@ struct GpuVfs {
     uint8_t        pragma_severity;
     uint8_t        undef_severity; // 0 disabled, 1 warning, 2 error
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
+    bool           input_defs_late; // Safe to install private defines after shared template/PCH
     char*          d_paths;         // all file paths
     uint32_t       paths_size;
     VfsFileEntry*  d_files;

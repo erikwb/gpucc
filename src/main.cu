@@ -1271,7 +1271,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (opt.rust) vfs_b.raw_source_limit = rust_source_limit;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = !opt.deps && !(opt.compile_flags & CF_AARCH64) && (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    bool enable_pch = !opt.deps && !opt.cxx && !opt.rust && !(opt.compile_flags & CF_A64_COFF) &&
+                      !opt.layout.kind && opt.warnings.enabled == 0 &&
+                      (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
@@ -1488,7 +1490,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
         ~OutdirPrecreator() { join_all(); }
     } precreator;
-    if (!opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32 && !(opt.compile_flags & CF_AARCH64)) {
+    if (!opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
         precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
     }
 
@@ -1562,6 +1564,15 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         if (bg_pin_thr.joinable()) bg_pin_thr.join();
     };
 
+    vfs.strict_pp = (opt.compile_flags & CF_AARCH64) != 0;
+    vfs.diagnostic_color = opt.warnings.color;
+    vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
+        ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;
+    vfs.trigraph_severity = vfs.strict_pp && (opt.warnings.enabled & AW_TRIGRAPHS)
+        ? ((opt.warnings.errors & AW_TRIGRAPHS) ? 2 : 1) : 0;
+    vfs.pragma_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNKNOWN_PRAGMA)
+        ? ((opt.warnings.errors & AW_UNKNOWN_PRAGMA) ? 2 : 1) : 0;
+
     GpuPchContext local_pch_ctx;
     const GpuPchContext* active_pch = nullptr;
     double pch_build_ms = 0.0;
@@ -1594,14 +1605,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                     gpu_release_multi_pch(daemon->cached_pch);
                     daemon->cached_pch_valid = false;
                 }
-                gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms);
+                gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms, pch_plan.input_def_hashes, pch_plan.hdr_expands_priv);
                 daemon->cached_pch_sig_lo = cur_pch_sig_lo;
                 daemon->cached_pch_sig_hi = cur_pch_sig_hi;
                 daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0);
                 if (daemon->cached_pch_valid) active_pch = &daemon->cached_pch;
             }
         } else {
-            gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms);
+            gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms, pch_plan.input_def_hashes, pch_plan.hdr_expands_priv);
             if (local_pch_ctx.num_pchs > 0) active_pch = &local_pch_ctx;
         }
     }
@@ -1610,6 +1621,13 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (active_pch && active_pch->num_pchs > 0) {
         if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(opt.batch_size);
         else CUDA_CHECK(cudaMalloc(&d_tu_pch_id, opt.batch_size));
+        if (getenv("GPUCC_TRACE")) {
+            uint32_t nbad = 0, assigned = 0;
+            for (uint8_t b : active_pch->bad_pchs) if (b) nbad++;
+            for (int8_t p : pch_plan.tu_pch_id) if (p >= 0 && ((size_t)p >= active_pch->bad_pchs.size() || !active_pch->bad_pchs[(size_t)p])) assigned++;
+            fprintf(stderr, "[TRACE-PCH-ASSIGN] num_pchs=%u bad_pchs=%u primary_assigned=%u/%u\n",
+                    active_pch->num_pchs, nbad, assigned, total_tus);
+        }
     }
 
     std::thread writer_thr;
@@ -1640,7 +1658,22 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         CUDA_CHECK(cudaMemcpy(d_tus, h_tus.data(), sizeof(TuDesc) * w_count, cudaMemcpyHostToDevice));
         if (d_tu_pch_id) {
             std::vector<int8_t> h_pch_ids(w_count);
-            for (uint32_t i = 0; i < w_count; i++) h_pch_ids[i] = pch_plan.tu_pch_id[wave_order[w_start + i]];
+            for (uint32_t i = 0; i < w_count; i++) {
+                uint32_t orig_idx = wave_order[w_start + i];
+                int8_t pid = pch_plan.tu_pch_id[orig_idx];
+                if (pid >= 0 && (size_t)pid < active_pch->bad_pchs.size() && active_pch->bad_pchs[(size_t)pid]) {
+                    pid = -1;
+                    uint64_t best_b = 0;
+                    uint32_t m = (orig_idx < pch_plan.tu_pch_mask.size()) ? pch_plan.tu_pch_mask[orig_idx] : 0u;
+                    for (uint32_t p = 0; p < active_pch->num_pchs && p < 32u; ++p) {
+                        if (!(m & (1u << p))) continue;
+                        if (p < active_pch->bad_pchs.size() && active_pch->bad_pchs[p]) continue;
+                        uint64_t pb = (p < pch_plan.pch_bytes.size()) ? pch_plan.pch_bytes[p] : 1u;
+                        if (pb > best_b) { best_b = pb; pid = (int8_t)p; }
+                    }
+                }
+                h_pch_ids[i] = pid;
+            }
             CUDA_CHECK(cudaMemcpy(d_tu_pch_id, h_pch_ids.data(), w_count, cudaMemcpyHostToDevice));
         }
         auto tw_s1 = std::chrono::high_resolution_clock::now();
