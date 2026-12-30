@@ -310,6 +310,9 @@ struct A64Emitter {
             if (op==VQ_UMLAL_2S) {
                 emit(0xfd400171); // ldr d17,[x11]
                 emit(0xfd400112); // ldr d18,[x8]
+            } else if (op==VQ_EOR3) {
+                emit(0x3dc00171); // ldr q17,[x11]
+                emit(0x3dc00112); // ldr q18,[x8]
             } else if (!a64_vector_unary(op)) emit(0x3dc00111); // ldr q17,[x8]
             switch (op) {
             case VQ_EOR:      emit(0x6e311e10); break;
@@ -327,6 +330,7 @@ struct A64Emitter {
             case VQ_XTN_2D:   emit(0x0ea12a10); break;
             case VQ_SHRN_2D:  emit(0x0f008610 | ((64u-unsigned(o.imm))<<16)); break;
             case VQ_UMLAL_2S: emit(0x2eb28230); break; // umlal v16.2d,v17.2s,v18.2s
+            case VQ_EOR3:     emit(0xce114a10); break; // eor3 v16.16b,v16.16b,v17.16b,v18.16b
             }
             emit(a64_vector_narrows(op) ? 0xfd000150 : 0x3d800150); // str d16 or q16,[x10]
             break;
@@ -337,6 +341,10 @@ struct A64Emitter {
                 if (align_w > 1u) {
                     while (pos % align_w) emit(0xd503201fu);
                 }
+            } else if (o.r1 == 3) {
+                emit(0xaa0803feu); // mov x30, x8
+                emit(0xd50320ffu); // hint #7 (xpaclri)
+                emit(0xaa1e03e8u); // mov x8, x30
             } else {
                 emit((uint32_t)o.imm);
             }
@@ -1352,6 +1360,7 @@ static __global__ void k_arch_d_lower_a64(
         for (unsigned i=0; i<fm.ir_len; ++i) {
             const IrOp& op = ops[i];
             if (op.op == IR_CALL_SYM || op.op == IR_CALL_R64 || op.op == IR_A64_GUARD_CHECK ||
+                (op.op == IR_A64_SYSTEM && op.r1 == 3) ||
                 ((env.compile_flags & CF_A64_PIC) && (op.op==IR_LEA_RIP_RELOC || op.op==IR_MOV_RIP_GOT) &&
                  op.r2==REL_SYM && op.imm<env.num_syms && env.syms[op.imm].is_tls)) { nonleaf = true; break; }
         }

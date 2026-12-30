@@ -104,6 +104,7 @@ test-aarch64: all native-a64-shims
 	./tests/aarch64/parallel-parse-canon.sh; \
 	./tests/aarch64/aurora-linux-compat.sh; \
 	./tests/aarch64/aurora-linux-wave4.sh; \
+	./tests/aarch64/aurora-linux-wave5.sh; \
 	./tests/aarch64/sysreg-asm.sh; \
 	./tests/aarch64/generic-call.sh; \
 	./tests/aarch64/maytrap.sh; \

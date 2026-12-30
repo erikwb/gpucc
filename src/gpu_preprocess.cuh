@@ -2903,9 +2903,12 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     if (use_inline_1p) arg_bytes = s_alen0;
     else { for (int k = 0; k < nargs; k++) arg_bytes += arg_len[k]; }
     uint32_t avail = (scr.pos < scr.cap) ? (scr.cap - scr.pos) : 0u;
-    uint32_t base_want = (depth <= 2u) ? 65536u : ((depth <= 5u) ? 16384u : 4096u);
+    // Deep Linux macros (FIELD_PREP/FIELD_GET/GENMASK/read_poll_timeout_atomic) can
+    // expand to 50-380 KiB per call; ITF_SUBST -> ITF_SCAN compacts scr.pos right
+    // after substitution finishes, so generous speculative buffers do not accumulate.
+    uint32_t base_want = (depth <= 1u) ? 524288u : ((depth <= 3u) ? 262144u : ((depth <= 6u) ? 131072u : 65536u));
     uint32_t want  = m.body_len * 2u + arg_bytes * 4u + base_want;
-    if (want > 524288u) want = 524288u;
+    if (want > 1048576u) want = 1048576u;
     if (avail > 512u && want > avail / 2u) want = avail / 2u;
     uint32_t sub_cap = 0;
     char* sub_buf = scr.alloc(want, sub_cap);
@@ -11653,6 +11656,8 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
                 if (soff + exact <= stage_cap) {
                     scr.restore(exp_mark);
                     if (dlog && !dlog->priv_only) dlog->reset();
+                    ectx.incomplete = false;
+                    ectx.clock_macro = false;
                     ectx.ccache = nullptr;
                     ectx.cc_text = nullptr;
                     ectx.root_out_buf = nullptr;
@@ -12975,7 +12980,7 @@ inline bool run_gpu_preprocessor(
             if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
             if (stage_cap > 512ULL * 1024 * 1024) stage_cap = 512ULL * 1024 * 1024;
             d_stage_buf = C.stage_buf.ensure<char>(stage_cap);
-            const uint32_t exp_scratch_sz  = vfs.strict_pp ? (hi_vram_pp ? 2097152u : 1048576u) : 524288u;
+            const uint32_t exp_scratch_sz  = vfs.strict_pp ? (hi_vram_pp ? 4194304u : 2097152u) : 524288u;
             const uint32_t worker_out_cap  = (vfs.strict_pp && hi_vram_pp) ? 1048576u : 393216u;
 
             PpCounters counters{};
@@ -13026,7 +13031,8 @@ inline bool run_gpu_preprocessor(
                     d_feed = d_scid;
                 }
 
-                uint32_t limit = vfs.strict_pp ? max_exp_w / 2 : max_exp_w;
+                uint32_t limit = vfs.strict_pp ? (max_exp_w / 2u < 512u ? max_exp_w / 2u : 512u) : max_exp_w;
+                if (limit == 0u) limit = 1u;
                 uint32_t ew = (tot_m < limit) ? tot_m : limit;
                 char* d_exp_scr   = C.exp_scr.ensure<char>((size_t)ew * exp_scratch_sz);
                 char* d_wout      = C.worker_out.ensure<char>((size_t)ew * worker_out_cap);

@@ -558,20 +558,65 @@ struct A64ModuleAsm {
             out_reg = r;
             return true;
         };
+        auto parse_wreg = [](const char* s, unsigned n, bool allow_sp, unsigned& out_reg) -> bool {
+            a64_trim_span(s, n);
+            if (allow_sp && dev_streq_cstr(s, n, "wsp")) { out_reg = 31u; return true; }
+            if (dev_streq_cstr(s, n, "wzr")) { out_reg = 31u; return !allow_sp; }
+            if ((n != 2 && n != 3) || (s[0] != 'w' && s[0] != 'W') || s[1] < '0' || s[1] > '9') return false;
+            unsigned r = (unsigned)(s[1] - '0');
+            if (n == 3) {
+                if (r == 0 || s[2] < '0' || s[2] > '9') return false;
+                r = r * 10u + (unsigned)(s[2] - '0');
+            }
+            if (r > 30u) return false;
+            out_reg = r;
+            return true;
+        };
 
-        uint32_t words[64];
+        uint32_t words[128];
         unsigned nwords = 0;
-        int num_lbl_pos[10];
-        for (int i = 0; i < 10; ++i) num_lbl_pos[i] = -1;
-        struct FwdFix { unsigned word_idx; uint8_t digit; };
-        FwdFix fwd[16];
+        struct NumLbl { uint16_t num; int pos; };
+        NumLbl num_lbls[32];
+        unsigned n_num_lbls = 0;
+        // FwdFix kind: 0 = 19-bit (cbz/cbnz/b.cond), 1 = 14-bit (tbz/tbnz), 2 = 26-bit (b)
+        struct FwdFix { unsigned word_idx; uint16_t num; uint8_t kind; };
+        FwdFix fwd[32];
         unsigned nfwd = 0;
+        struct ExecReloc { unsigned word_idx; unsigned target_sid; uint16_t rtype; };
+        ExecReloc relocs[16];
+        unsigned nrelocs = 0;
+        struct VisDecl { unsigned s, n; bool is_global; };
+        VisDecl vis[4];
+        unsigned nvis = 0;
 
-        bool sym_is_global = false;
-        unsigned glb_s = 0, glb_n = 0;
+        auto find_num_lbl = [&](uint16_t num) -> int {
+            for (unsigned i = 0; i < n_num_lbls; ++i)
+                if (num_lbls[i].num == num) return num_lbls[i].pos;
+            return -1;
+        };
+        auto parse_num_target = [](const char* s, unsigned n, uint16_t& out_num, bool& is_fwd) -> bool {
+            if (n < 2 || n > 5) return false;
+            char dir = s[n - 1];
+            if (dir != 'b' && dir != 'f') return false;
+            unsigned v = 0;
+            for (unsigned i = 0; i + 1 < n; ++i) {
+                if (s[i] < '0' || s[i] > '9') return false;
+                v = v * 10u + (unsigned)(s[i] - '0');
+            }
+            if (v > 9999u) return false;
+            out_num = (uint16_t)v;
+            is_fwd = (dir == 'f');
+            return true;
+        };
+
+        bool saw_type_func = false;
+        bool saw_size_dir = false;
+        uint32_t size_words = 0;
         bool seen_label = false;
         unsigned lbl_s = 0, lbl_n = 0;
         unsigned lbl_word = 0;
+        bool seen_end_label = false;
+        unsigned end_lbl_s = 0, end_lbl_n = 0;
         unsigned max_align = 4u;
         bool saw_pop = false;
 
@@ -580,8 +625,8 @@ struct A64ModuleAsm {
             bool is_loc = take_kw(".local");
             if (is_loc || take_kw(".globl") || take_kw(".global")) {
                 unsigned ns = 0, nn = 0;
-                if (!space() || !read_ident(ns, nn) || !end_statement()) return false;
-                glb_s = ns; glb_n = nn; sym_is_global = !is_loc;
+                if (!space() || !read_ident(ns, nn) || !end_statement() || nvis >= 4) return false;
+                vis[nvis++] = {ns, nn, !is_loc};
                 continue;
             }
             if (take_kw(".type")) {
@@ -592,6 +637,7 @@ struct A64ModuleAsm {
                 space();
                 if (!take("@function") && !take("%function") && !take("STT_FUNC")) return false;
                 if (!end_statement()) return false;
+                saw_type_func = true;
                 continue;
             }
             if (take_kw(".size")) {
@@ -608,54 +654,87 @@ struct A64ModuleAsm {
                 if (!seen_label || nn != lbl_n || bn != lbl_n ||
                     !dev_streq(text + ns, nn, text + lbl_s, lbl_n) ||
                     !dev_streq(text + bs, bn, text + lbl_s, lbl_n)) return false;
+                saw_size_dir = true;
+                size_words = nwords - lbl_word;
                 continue;
             }
             if (take_kw(".balign")) {
                 unsigned al = 0;
-                if (!space() || !byte_value(al) || al < 4 || (al & (al - 1)) || !end_statement()) return false;
+                if (seen_end_label || !space() || !byte_value(al) || al < 4 || (al & (al - 1)) || !end_statement()) return false;
                 if (al > max_align) max_align = al;
                 unsigned aw = al / 4u;
                 while (nwords % aw) {
-                    if (nwords >= 64) return false;
+                    if (nwords >= 128) return false;
                     words[nwords++] = 0xd503201fu;
                 }
                 continue;
             }
-            // Numeric local label `0:` .. `9:`
+            // Numeric local label `0:` .. `9999:`
             if (p + 1 < len && text[p] >= '0' && text[p] <= '9') {
-                unsigned q = p + 1;
+                unsigned q = p;
+                unsigned lnum = 0;
+                unsigned ndig = 0;
+                while (q < len && text[q] >= '0' && text[q] <= '9' && ndig < 4) {
+                    lnum = lnum * 10u + (unsigned)(text[q] - '0');
+                    ++q; ++ndig;
+                }
                 while (q < len && (text[q] == ' ' || text[q] == '\t')) ++q;
                 if (q < len && text[q] == ':') {
-                    uint8_t d = (uint8_t)(text[p] - '0');
+                    if (seen_end_label) return false;
+                    uint16_t d = (uint16_t)lnum;
                     p = q + 1;
                     end_statement();
-                    num_lbl_pos[d] = (int)nwords;
-                    // Resolve any pending forward branches to this digit
+                    bool updated = false;
+                    for (unsigned li = 0; li < n_num_lbls; ++li) {
+                        if (num_lbls[li].num == d) { num_lbls[li].pos = (int)nwords; updated = true; break; }
+                    }
+                    if (!updated) {
+                        if (n_num_lbls >= 32) return false;
+                        num_lbls[n_num_lbls++] = {d, (int)nwords};
+                    }
+                    // Resolve any pending forward branches to this label number
                     for (unsigned fi = 0; fi < nfwd; ++fi) {
-                        if (fwd[fi].digit == d) {
+                        if (fwd[fi].num == d) {
                             int delta = (int)nwords - (int)fwd[fi].word_idx;
-                            if (delta < -(1 << 18) || delta >= (1 << 18)) return false;
-                            words[fwd[fi].word_idx] |= ((uint32_t)delta & 0x7ffffu) << 5;
-                            fwd[fi].digit = 255;
+                            if (fwd[fi].kind == 0) {
+                                if (delta < -(1 << 18) || delta >= (1 << 18)) return false;
+                                words[fwd[fi].word_idx] |= ((uint32_t)delta & 0x7ffffu) << 5;
+                            } else if (fwd[fi].kind == 1) {
+                                if (delta < -(1 << 13) || delta >= (1 << 13)) return false;
+                                words[fwd[fi].word_idx] |= ((uint32_t)delta & 0x3fffu) << 5;
+                            } else {
+                                if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
+                                words[fwd[fi].word_idx] |= ((uint32_t)delta & 0x3ffffffu);
+                            }
+                            fwd[fi].num = 0xffffu;
                         }
                     }
                     continue;
                 }
             }
-            // Function label `<ident>:`
+            // Function or trailing end label `<ident>:`
             if (has_label_ahead()) {
-                if (seen_label || nwords != 0) return false;
-                if (!read_ident(lbl_s, lbl_n)) return false;
+                if (!seen_label) {
+                    if (nwords != 0) return false;
+                    if (!read_ident(lbl_s, lbl_n)) return false;
+                    space();
+                    if (!take(":")) return false;
+                    end_statement();
+                    seen_label = true;
+                    lbl_word = nwords;
+                    continue;
+                }
+                if (seen_end_label || nwords == 0) return false;
+                if (!read_ident(end_lbl_s, end_lbl_n)) return false;
                 space();
                 if (!take(":")) return false;
                 end_statement();
-                seen_label = true;
-                lbl_word = nwords;
+                seen_end_label = true;
                 continue;
             }
 
             // Instruction line
-            if (!seen_label || nwords >= 64) return false;
+            if (!seen_label || seen_end_label || nwords >= 128) return false;
             unsigned ls = p;
             while (p < len && text[p] != '\n' && text[p] != ';') ++p;
             const char* line = text + ls;
@@ -668,22 +747,27 @@ struct A64ModuleAsm {
             a64_trim_span(line, llen);
             if (!llen) continue;
 
-            // Normalize tabs to single spaces for barrier check
+            // Normalize tabs and repeated spaces to single spaces
             char norm[128];
-            if (llen >= sizeof(norm)) return false;
-            for (unsigned k = 0; k < llen; ++k) norm[k] = (line[k] == '\t') ? ' ' : line[k];
-            norm[llen] = 0;
+            unsigned nlen = 0;
+            for (unsigned k = 0; k < llen; ++k) {
+                char c = (line[k] == '\t') ? ' ' : line[k];
+                if (c == ' ' && nlen > 0 && norm[nlen - 1] == ' ') continue;
+                if (nlen + 1 >= sizeof(norm)) return false;
+                norm[nlen++] = c;
+            }
+            norm[nlen] = 0;
 
-            uint32_t bw = a64_barrier(norm, llen, true);
+            uint32_t bw = a64_barrier(norm, nlen, true);
             if (bw) { words[nwords++] = bw; continue; }
 
             // Parse mnemonic + operand substring
             unsigned mp = 0;
-            while (mp < llen && norm[mp] != ' ') ++mp;
+            while (mp < nlen && norm[mp] != ' ') ++mp;
             const char* mn = norm;
             unsigned mln = mp;
             const char* ops = norm + mp;
-            unsigned oln = llen - mp;
+            unsigned oln = nlen - mp;
             a64_trim_span(ops, oln);
             auto mn_eq = [&](const char* lit) { return dev_streq_cstr(mn, mln, lit); };
 
@@ -699,16 +783,88 @@ struct A64ModuleAsm {
                 words[nwords++] = 0xd65f0000u | (rn << 5);
                 continue;
             }
-            if (mn_eq("mov")) {
-                unsigned comma = 0;
-                while (comma < oln && ops[comma] != ',') ++comma;
-                if (comma >= oln) return false;
-                unsigned rd = 0, rm = 0;
-                if (!parse_xreg(ops, comma, true, rd) || !parse_xreg(ops + comma + 1, oln - comma - 1, true, rm))
-                    return false;
-                if (rd == 31u && rm == 31u) return false;
-                if (rd == 31u || rm == 31u) words[nwords++] = 0x91000000u | (rm << 5) | rd;
-                else words[nwords++] = 0xaa0003e0u | (rm << 16) | rd;
+            if (mn_eq("movz") || mn_eq("movk") || mn_eq("mov")) {
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                const char* op1 = ops + c1 + 1;
+                unsigned n1 = oln - c1 - 1;
+                a64_trim_span(op1, n1);
+                if (mn_eq("mov") && (n1 == 0 || op1[0] != '#')) {
+                    unsigned rd = 0, rm = 0;
+                    if (!parse_xreg(ops, c1, true, rd) || !parse_xreg(op1, n1, true, rm))
+                        return false;
+                    if (rd == 31u && rm == 31u) return false;
+                    if (rd == 31u || rm == 31u) words[nwords++] = 0x91000000u | (rm << 5) | rd;
+                    else words[nwords++] = 0xaa0003e0u | (rm << 16) | rd;
+                    continue;
+                }
+                unsigned rd = 0;
+                bool is64 = parse_xreg(ops, c1, false, rd);
+                if (!is64 && !parse_wreg(ops, c1, false, rd)) return false;
+                if (rd == 31u) return false; // xzr/wzr invalid as movz/movk dst
+                unsigned c2 = 0;
+                while (c2 < n1 && op1[c2] != ',') ++c2;
+                const char* ims = op1;
+                unsigned imn = c2;
+                a64_trim_span(ims, imn);
+                if (imn < 2 || ims[0] != '#') return false;
+                uint64_t imm = 0;
+                if (!a64_eval_u64_expr(ims + 1, imn - 1, imm) || imm > 0xffffULL) return false;
+                unsigned hw = 0;
+                if (c2 < n1) {
+                    if (mn_eq("mov")) return false;
+                    const char* shs = op1 + c2 + 1;
+                    unsigned shn = n1 - c2 - 1;
+                    a64_trim_span(shs, shn);
+                    if (shn < 5 || !dev_streq_cstr(shs, 4, "lsl ")) return false;
+                    shs += 4; shn -= 4;
+                    a64_trim_span(shs, shn);
+                    if (shn < 2 || shs[0] != '#') return false;
+                    uint64_t sh = 0;
+                    if (!a64_eval_u64_expr(shs + 1, shn - 1, sh)) return false;
+                    if ((sh & 15ULL) != 0ULL || sh > (is64 ? 48ULL : 16ULL)) return false;
+                    hw = (unsigned)(sh >> 4);
+                }
+                uint32_t base = mn_eq("movk")
+                    ? (is64 ? 0xf2800000u : 0x72800000u)
+                    : (is64 ? 0xd2800000u : 0x52800000u);
+                words[nwords++] = base | (hw << 21) | ((uint32_t)imm << 5) | rd;
+                continue;
+            }
+            if (mn_eq("cmp")) {
+                // `cmp xN/wN, #imm12[, lsl #12]`
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned rn = 0;
+                bool is64 = parse_xreg(ops, c1, true, rn);
+                if (!is64 && !parse_wreg(ops, c1, true, rn)) return false;
+                const char* op1 = ops + c1 + 1;
+                unsigned n1 = oln - c1 - 1;
+                a64_trim_span(op1, n1);
+                unsigned c2 = 0;
+                while (c2 < n1 && op1[c2] != ',') ++c2;
+                const char* ims = op1;
+                unsigned imn = c2;
+                a64_trim_span(ims, imn);
+                if (imn < 2 || ims[0] != '#') return false;
+                uint64_t imm = 0;
+                if (!a64_eval_u64_expr(ims + 1, imn - 1, imm) || imm > 0xfffULL) return false;
+                unsigned sh = 0;
+                if (c2 < n1) {
+                    const char* shs = op1 + c2 + 1;
+                    unsigned shn = n1 - c2 - 1;
+                    a64_trim_span(shs, shn);
+                    if (shn < 5 || !dev_streq_cstr(shs, 4, "lsl ")) return false;
+                    shs += 4; shn -= 4;
+                    a64_trim_span(shs, shn);
+                    if (shn < 2 || shs[0] != '#') return false;
+                    uint64_t sv = 0;
+                    if (!a64_eval_u64_expr(shs + 1, shn - 1, sv) || (sv != 0ULL && sv != 12ULL)) return false;
+                    sh = (sv == 12ULL) ? 1u : 0u;
+                }
+                words[nwords++] = (is64 ? 0xf100001fu : 0x7100001fu) | (sh << 22) | ((uint32_t)imm << 10) | (rn << 5);
                 continue;
             }
             if (mn_eq("mrs") || mn_eq("msr")) {
@@ -719,37 +875,76 @@ struct A64ModuleAsm {
                 const char* a0 = ops; unsigned n0 = comma;
                 const char* a1 = ops + comma + 1; unsigned n1 = oln - comma - 1;
                 a64_trim_span(a0, n0); a64_trim_span(a1, n1);
-                unsigned rt = 0;
                 const char* sreg = is_write ? a0 : a1;
                 unsigned slen = is_write ? n0 : n1;
                 const char* rstr = is_write ? a1 : a0;
                 unsigned rlen = is_write ? n1 : n0;
-                if (!parse_xreg(rstr, rlen, false, rt)) return false;
-                char low_sreg[24];
+                char low_sreg[32];
                 if (!slen || slen > sizeof(low_sreg)) return false;
                 for (unsigned k = 0; k < slen; ++k) {
                     char c = sreg[k];
                     low_sreg[k] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
                 }
+                if (is_write && (dev_streq_cstr(low_sreg, slen, "daifset") ||
+                                 dev_streq_cstr(low_sreg, slen, "daifclr"))) {
+                    if (rlen < 2 || rstr[0] != '#') return false;
+                    uint64_t imm = 0;
+                    if (!a64_eval_u64_expr(rstr + 1, rlen - 1, imm) || imm > 15ULL) return false;
+                    uint32_t base = dev_streq_cstr(low_sreg, slen, "daifset") ? 0xd50340dfu : 0xd50340ffu;
+                    words[nwords++] = base | ((uint32_t)imm << 8);
+                    continue;
+                }
+                unsigned rt = 0;
+                if (!parse_xreg(rstr, rlen, false, rt)) return false;
                 unsigned field = A64SysReg{low_sreg, slen, 0}.reg_field(is_write);
                 if (!field) return false;
                 words[nwords++] = (is_write ? 0xd5000000u : 0xd5200000u) | (field << 5) | rt;
                 continue;
             }
             if (mn_eq("orr") || mn_eq("and") || mn_eq("bic")) {
-                // `orr/and/bic xD, xN, #<expr>` (ARMv8 logical imm: Rd=31 is sp, Rn=31 is xzr)
+                // Immediate: `orr/and/bic xD, xN, #<expr>` (Rd=31 is sp, Rn=31 is xzr)
+                // Shifted register (`orr` only): `orr xD/wD, xN/wN, xM/wM[, lsl #<sh>]`
                 unsigned c1 = 0;
                 while (c1 < oln && ops[c1] != ',') ++c1;
                 if (c1 >= oln) return false;
                 unsigned c2 = c1 + 1;
                 while (c2 < oln && ops[c2] != ',') ++c2;
                 if (c2 >= oln) return false;
-                unsigned rd = 0, rn = 0;
-                if (!parse_xreg(ops, c1, true, rd) || !parse_xreg(ops + c1 + 1, c2 - c1 - 1, false, rn))
-                    return false;
                 const char* ims = ops + c2 + 1;
                 unsigned imn = oln - c2 - 1;
                 a64_trim_span(ims, imn);
+                if (mn_eq("orr") && (imn == 0 || ims[0] != '#')) {
+                    unsigned c3 = 0;
+                    while (c3 < imn && ims[c3] != ',') ++c3;
+                    unsigned rd = 0, rn = 0, rm = 0;
+                    bool is64 = parse_xreg(ops, c1, false, rd);
+                    if (is64) {
+                        if (!parse_xreg(ops + c1 + 1, c2 - c1 - 1, false, rn) ||
+                            !parse_xreg(ims, c3, false, rm)) return false;
+                    } else {
+                        if (!parse_wreg(ops, c1, false, rd) ||
+                            !parse_wreg(ops + c1 + 1, c2 - c1 - 1, false, rn) ||
+                            !parse_wreg(ims, c3, false, rm)) return false;
+                    }
+                    uint64_t sh = 0;
+                    if (c3 < imn) {
+                        const char* shs = ims + c3 + 1;
+                        unsigned shn = imn - c3 - 1;
+                        a64_trim_span(shs, shn);
+                        if (shn < 5 || !dev_streq_cstr(shs, 4, "lsl ")) return false;
+                        shs += 4; shn -= 4;
+                        a64_trim_span(shs, shn);
+                        if (shn < 2 || shs[0] != '#' ||
+                            !a64_eval_u64_expr(shs + 1, shn - 1, sh) ||
+                            sh >= (is64 ? 64ULL : 32ULL)) return false;
+                    }
+                    words[nwords++] = (is64 ? 0xaa000000u : 0x2a000000u) | (rm << 16) |
+                                      ((uint32_t)sh << 10) | (rn << 5) | rd;
+                    continue;
+                }
+                unsigned rd = 0, rn = 0;
+                if (!parse_xreg(ops, c1, true, rd) || !parse_xreg(ops + c1 + 1, c2 - c1 - 1, false, rn))
+                    return false;
                 if (imn < 2 || ims[0] != '#') return false;
                 uint64_t val = 0;
                 if (!a64_eval_u64_expr(ims + 1, imn - 1, val)) return false;
@@ -758,6 +953,306 @@ struct A64ModuleAsm {
                 if (!a64_encode_bitmask64(val, enc)) return false;
                 uint32_t base = mn_eq("orr") ? 0xb2000000u : 0x92000000u;
                 words[nwords++] = base | (enc << 10) | (rn << 5) | rd;
+                continue;
+            }
+            if (mn_eq("ubfx")) {
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned c2 = c1 + 1;
+                while (c2 < oln && ops[c2] != ',') ++c2;
+                if (c2 >= oln) return false;
+                unsigned c3 = c2 + 1;
+                while (c3 < oln && ops[c3] != ',') ++c3;
+                if (c3 >= oln) return false;
+                unsigned rd = 0, rn = 0;
+                bool is64 = parse_xreg(ops, c1, false, rd);
+                if (is64) {
+                    if (!parse_xreg(ops + c1 + 1, c2 - c1 - 1, false, rn)) return false;
+                } else {
+                    if (!parse_wreg(ops, c1, false, rd) ||
+                        !parse_wreg(ops + c1 + 1, c2 - c1 - 1, false, rn)) return false;
+                }
+                const char* lsbs = ops + c2 + 1; unsigned lsbn = c3 - c2 - 1;
+                const char* ws = ops + c3 + 1; unsigned wn = oln - c3 - 1;
+                a64_trim_span(lsbs, lsbn); a64_trim_span(ws, wn);
+                if (lsbn < 2 || lsbs[0] != '#' || wn < 2 || ws[0] != '#') return false;
+                uint64_t lsb = 0, width = 0;
+                if (!a64_eval_u64_expr(lsbs + 1, lsbn - 1, lsb) ||
+                    !a64_eval_u64_expr(ws + 1, wn - 1, width)) return false;
+                uint64_t maxb = is64 ? 64ULL : 32ULL;
+                if (width < 1ULL || lsb >= maxb || width > maxb - lsb) return false;
+                words[nwords++] = (is64 ? 0xd3400000u : 0x53000000u) |
+                                  ((uint32_t)lsb << 16) | ((uint32_t)(lsb + width - 1ULL) << 10) |
+                                  (rn << 5) | rd;
+                continue;
+            }
+            if (mn_eq("add") || mn_eq("subs")) {
+                bool is_subs = mn_eq("subs");
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned c2 = c1 + 1;
+                while (c2 < oln && ops[c2] != ',') ++c2;
+                if (c2 >= oln) return false;
+                const char* op2 = ops + c2 + 1;
+                unsigned n2 = oln - c2 - 1;
+                a64_trim_span(op2, n2);
+                if (!is_subs && n2 > 6 && dev_streq_cstr(op2, 6, ":lo12:")) {
+                    unsigned rd = 0, rn = 0;
+                    if (!parse_xreg(ops, c1, true, rd) ||
+                        !parse_xreg(ops + c1 + 1, c2 - c1 - 1, true, rn)) return false;
+                    const char* sn = op2 + 6;
+                    unsigned snl = n2 - 6;
+                    a64_trim_span(sn, snl);
+                    if (nrelocs >= 16) return false;
+                    int target = lookup_or_extern_sym(sn, snl);
+                    if (target < 0) return false;
+                    relocs[nrelocs++] = {nwords, (unsigned)target, 277u}; // R_AARCH64_ADD_ABS_LO12_NC
+                    words[nwords++] = 0x91000000u | (rn << 5) | rd;
+                    continue;
+                }
+                if (n2 >= 2 && op2[0] == '#') {
+                    unsigned rd = 0, rn = 0;
+                    bool is64 = parse_xreg(ops, c1, !is_subs, rd);
+                    if (is64) {
+                        if (!parse_xreg(ops + c1 + 1, c2 - c1 - 1, true, rn)) return false;
+                    } else {
+                        if (!parse_wreg(ops, c1, !is_subs, rd) ||
+                            !parse_wreg(ops + c1 + 1, c2 - c1 - 1, true, rn)) return false;
+                    }
+                    unsigned c3 = 0;
+                    while (c3 < n2 && op2[c3] != ',') ++c3;
+                    const char* ims = op2;
+                    unsigned imn = c3;
+                    a64_trim_span(ims, imn);
+                    uint64_t imm = 0;
+                    if (imn < 2 || ims[0] != '#' ||
+                        !a64_eval_u64_expr(ims + 1, imn - 1, imm) || imm > 0xfffULL) return false;
+                    unsigned sh = 0;
+                    if (c3 < n2) {
+                        const char* shs = op2 + c3 + 1;
+                        unsigned shn = n2 - c3 - 1;
+                        a64_trim_span(shs, shn);
+                        if (shn < 5 || !dev_streq_cstr(shs, 4, "lsl ")) return false;
+                        shs += 4; shn -= 4;
+                        a64_trim_span(shs, shn);
+                        uint64_t sv = 0;
+                        if (shn < 2 || shs[0] != '#' ||
+                            !a64_eval_u64_expr(shs + 1, shn - 1, sv) || (sv != 0ULL && sv != 12ULL)) return false;
+                        sh = (sv == 12ULL) ? 1u : 0u;
+                    }
+                    uint32_t base = is_subs
+                        ? (is64 ? 0xf1000000u : 0x71000000u)
+                        : (is64 ? 0x91000000u : 0x11000000u);
+                    words[nwords++] = base | (sh << 22) | ((uint32_t)imm << 10) | (rn << 5) | rd;
+                    continue;
+                }
+                if (is_subs) return false;
+                unsigned c3 = 0;
+                while (c3 < n2 && op2[c3] != ',') ++c3;
+                unsigned rd = 0, rn = 0, rm = 0;
+                bool is64 = parse_xreg(ops, c1, false, rd);
+                if (is64) {
+                    if (!parse_xreg(ops + c1 + 1, c2 - c1 - 1, false, rn) ||
+                        !parse_xreg(op2, c3, false, rm)) return false;
+                } else {
+                    if (!parse_wreg(ops, c1, false, rd) ||
+                        !parse_wreg(ops + c1 + 1, c2 - c1 - 1, false, rn) ||
+                        !parse_wreg(op2, c3, false, rm)) return false;
+                }
+                uint64_t sh = 0;
+                if (c3 < n2) {
+                    const char* shs = op2 + c3 + 1;
+                    unsigned shn = n2 - c3 - 1;
+                    a64_trim_span(shs, shn);
+                    if (shn < 5 || !dev_streq_cstr(shs, 4, "lsl ")) return false;
+                    shs += 4; shn -= 4;
+                    a64_trim_span(shs, shn);
+                    if (shn < 2 || shs[0] != '#' ||
+                        !a64_eval_u64_expr(shs + 1, shn - 1, sh) ||
+                        sh >= (is64 ? 64ULL : 32ULL)) return false;
+                }
+                words[nwords++] = (is64 ? 0x8b000000u : 0x0b000000u) | (rm << 16) |
+                                  ((uint32_t)sh << 10) | (rn << 5) | rd;
+                continue;
+            }
+            if (mn_eq("lsl") || mn_eq("lsr")) {
+                bool is_lsr = mn_eq("lsr");
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned c2 = c1 + 1;
+                while (c2 < oln && ops[c2] != ',') ++c2;
+                if (c2 >= oln) return false;
+                unsigned rd = 0, rn = 0;
+                bool is64 = parse_xreg(ops, c1, false, rd);
+                if (is64) {
+                    if (!parse_xreg(ops + c1 + 1, c2 - c1 - 1, false, rn)) return false;
+                } else {
+                    if (!parse_wreg(ops, c1, false, rd) ||
+                        !parse_wreg(ops + c1 + 1, c2 - c1 - 1, false, rn)) return false;
+                }
+                const char* op2 = ops + c2 + 1;
+                unsigned n2 = oln - c2 - 1;
+                a64_trim_span(op2, n2);
+                if (n2 >= 2 && op2[0] == '#') {
+                    uint64_t sh = 0;
+                    unsigned w = is64 ? 64u : 32u;
+                    if (!a64_eval_u64_expr(op2 + 1, n2 - 1, sh) || sh >= w) return false;
+                    unsigned immr = is_lsr ? (unsigned)sh : (sh ? (w - (unsigned)sh) : 0u);
+                    unsigned imms = is_lsr ? (w - 1u) : (w - 1u - (unsigned)sh);
+                    words[nwords++] = (is64 ? 0xd3400000u : 0x53000000u) |
+                                      (immr << 16) | (imms << 10) | (rn << 5) | rd;
+                    continue;
+                }
+                unsigned rm = 0;
+                if (!(is64 ? parse_xreg(op2, n2, false, rm) : parse_wreg(op2, n2, false, rm))) return false;
+                uint32_t base = is_lsr
+                    ? (is64 ? 0x9ac02400u : 0x1ac02400u)
+                    : (is64 ? 0x9ac02000u : 0x1ac02000u);
+                words[nwords++] = base | (rm << 16) | (rn << 5) | rd;
+                continue;
+            }
+            if (mn_eq("clz")) {
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned rd = 0, rn = 0;
+                bool is64 = parse_xreg(ops, c1, false, rd);
+                if (is64) {
+                    if (!parse_xreg(ops + c1 + 1, oln - c1 - 1, false, rn)) return false;
+                } else {
+                    if (!parse_wreg(ops, c1, false, rd) ||
+                        !parse_wreg(ops + c1 + 1, oln - c1 - 1, false, rn)) return false;
+                }
+                words[nwords++] = (is64 ? 0xdac01000u : 0x5ac01000u) | (rn << 5) | rd;
+                continue;
+            }
+            if (mn_eq("dc")) {
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                const char* dop = ops; unsigned dn = c1;
+                a64_trim_span(dop, dn);
+                char low_op[16];
+                if (!dn || dn > sizeof(low_op)) return false;
+                for (unsigned k = 0; k < dn; ++k) {
+                    char c = dop[k];
+                    low_op[k] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+                }
+                uint32_t base = A64DcInsn::op_base(low_op, dn);
+                unsigned rt = 0;
+                if (!base || !parse_xreg(ops + c1 + 1, oln - c1 - 1, false, rt)) return false;
+                words[nwords++] = base | rt;
+                continue;
+            }
+            if (mn_eq("adrp")) {
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned rd = 0;
+                if (!parse_xreg(ops, c1, false, rd) || rd == 31u || nrelocs >= 16) return false;
+                const char* sn = ops + c1 + 1;
+                unsigned snl = oln - c1 - 1;
+                a64_trim_span(sn, snl);
+                int target = lookup_or_extern_sym(sn, snl);
+                if (target < 0) return false;
+                relocs[nrelocs++] = {nwords, (unsigned)target, 275u}; // R_AARCH64_ADR_PREL_PG_HI21
+                words[nwords++] = 0x90000000u | rd;
+                continue;
+            }
+            if (mn_eq("b")) {
+                uint16_t d = 0; bool is_fwd = false;
+                if (parse_num_target(ops, oln, d, is_fwd)) {
+                    if (!is_fwd) {
+                        int pos = find_num_lbl(d);
+                        if (pos < 0) return false;
+                        int delta = pos - (int)nwords;
+                        if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
+                        words[nwords++] = 0x14000000u | ((uint32_t)delta & 0x3ffffffu);
+                    } else {
+                        if (nfwd >= 32) return false;
+                        fwd[nfwd++] = {nwords, d, 2};
+                        words[nwords++] = 0x14000000u;
+                    }
+                    continue;
+                }
+                if (nrelocs >= 16) return false;
+                int target = lookup_or_extern_sym(ops, oln);
+                if (target < 0) return false;
+                relocs[nrelocs++] = {nwords, (unsigned)target, 282u}; // R_AARCH64_JUMP26
+                words[nwords++] = 0x14000000u;
+                continue;
+            }
+            if (mln == 4 && mn[0] == 'b' && mn[1] == '.') {
+                const char* cc = mn + 2;
+                unsigned cond = 16u;
+                if (dev_streq_cstr(cc, 2, "eq")) cond = 0u;
+                else if (dev_streq_cstr(cc, 2, "ne")) cond = 1u;
+                else if (dev_streq_cstr(cc, 2, "cs") || dev_streq_cstr(cc, 2, "hs")) cond = 2u;
+                else if (dev_streq_cstr(cc, 2, "cc") || dev_streq_cstr(cc, 2, "lo")) cond = 3u;
+                else if (dev_streq_cstr(cc, 2, "mi")) cond = 4u;
+                else if (dev_streq_cstr(cc, 2, "pl")) cond = 5u;
+                else if (dev_streq_cstr(cc, 2, "vs")) cond = 6u;
+                else if (dev_streq_cstr(cc, 2, "vc")) cond = 7u;
+                else if (dev_streq_cstr(cc, 2, "hi")) cond = 8u;
+                else if (dev_streq_cstr(cc, 2, "ls")) cond = 9u;
+                else if (dev_streq_cstr(cc, 2, "ge")) cond = 10u;
+                else if (dev_streq_cstr(cc, 2, "lt")) cond = 11u;
+                else if (dev_streq_cstr(cc, 2, "gt")) cond = 12u;
+                else if (dev_streq_cstr(cc, 2, "le")) cond = 13u;
+                else if (dev_streq_cstr(cc, 2, "al")) cond = 14u;
+                uint16_t d = 0; bool is_fwd = false;
+                if (cond > 14u || !parse_num_target(ops, oln, d, is_fwd)) return false;
+                uint32_t base = 0x54000000u | cond;
+                if (!is_fwd) {
+                    int pos = find_num_lbl(d);
+                    if (pos < 0) return false;
+                    int delta = pos - (int)nwords;
+                    if (delta < -(1 << 18) || delta >= (1 << 18)) return false;
+                    words[nwords++] = base | (((uint32_t)delta & 0x7ffffu) << 5);
+                } else {
+                    if (nfwd >= 32) return false;
+                    fwd[nfwd++] = {nwords, d, 0};
+                    words[nwords++] = base;
+                }
+                continue;
+            }
+            if (mn_eq("tbz") || mn_eq("tbnz")) {
+                unsigned c1 = 0;
+                while (c1 < oln && ops[c1] != ',') ++c1;
+                if (c1 >= oln) return false;
+                unsigned c2 = c1 + 1;
+                while (c2 < oln && ops[c2] != ',') ++c2;
+                if (c2 >= oln) return false;
+                unsigned rt = 0;
+                bool is64 = parse_xreg(ops, c1, false, rt);
+                if (!is64 && !parse_wreg(ops, c1, false, rt)) return false;
+                const char* bs = ops + c1 + 1;
+                unsigned bn = c2 - c1 - 1;
+                a64_trim_span(bs, bn);
+                if (bn < 2 || bs[0] != '#') return false;
+                uint64_t bit = 0;
+                if (!a64_eval_u64_expr(bs + 1, bn - 1, bit) || bit > (is64 ? 63ULL : 31ULL)) return false;
+                const char* tgt = ops + c2 + 1;
+                unsigned tn = oln - c2 - 1;
+                a64_trim_span(tgt, tn);
+                uint16_t d = 0; bool is_fwd = false;
+                if (!parse_num_target(tgt, tn, d, is_fwd)) return false;
+                uint32_t base = (mn_eq("tbz") ? 0x36000000u : 0x37000000u) |
+                                (((uint32_t)bit >> 5) << 31) | (((uint32_t)bit & 31u) << 19) | rt;
+                if (!is_fwd) {
+                    int pos = find_num_lbl(d);
+                    if (pos < 0) return false;
+                    int delta = pos - (int)nwords;
+                    if (delta < -(1 << 13) || delta >= (1 << 13)) return false;
+                    words[nwords++] = base | (((uint32_t)delta & 0x3fffu) << 5);
+                } else {
+                    if (nfwd >= 32) return false;
+                    fwd[nfwd++] = {nwords, d, 1};
+                    words[nwords++] = base;
+                }
                 continue;
             }
             if (mn_eq("cbz") || mn_eq("cbnz")) {
@@ -769,32 +1264,33 @@ struct A64ModuleAsm {
                 const char* tgt = ops + c1 + 1;
                 unsigned tn = oln - c1 - 1;
                 a64_trim_span(tgt, tn);
-                if (tn != 2 || tgt[0] < '0' || tgt[0] > '9' || (tgt[1] != 'b' && tgt[1] != 'f')) return false;
-                uint8_t d = (uint8_t)(tgt[0] - '0');
+                uint16_t d = 0; bool is_fwd = false;
+                if (!parse_num_target(tgt, tn, d, is_fwd)) return false;
                 uint32_t base = (mn_eq("cbz") ? 0xb4000000u : 0xb5000000u) | rt;
-                if (tgt[1] == 'b') {
-                    if (num_lbl_pos[d] < 0) return false;
-                    int delta = num_lbl_pos[d] - (int)nwords;
+                if (!is_fwd) {
+                    int pos = find_num_lbl(d);
+                    if (pos < 0) return false;
+                    int delta = pos - (int)nwords;
                     if (delta < -(1 << 18) || delta >= (1 << 18)) return false;
                     words[nwords++] = base | (((uint32_t)delta & 0x7ffffu) << 5);
                 } else {
-                    if (nfwd >= 16) return false;
-                    fwd[nfwd++] = {nwords, d};
+                    if (nfwd >= 32) return false;
+                    fwd[nfwd++] = {nwords, d, 0};
                     words[nwords++] = base;
                 }
                 continue;
             }
             if (mn_eq("str") || mn_eq("ldr")) {
-                // `str xT, [sp, #<imm9>]!` or `ldr xT, [sp], #<imm9>`
                 unsigned c1 = 0;
                 while (c1 < oln && ops[c1] != ',') ++c1;
                 if (c1 >= oln) return false;
                 unsigned rt = 0;
-                if (!parse_xreg(ops, c1, false, rt)) return false;
+                bool is64 = parse_xreg(ops, c1, false, rt);
+                if (!is64 && !parse_wreg(ops, c1, false, rt)) return false;
                 const char* mem = ops + c1 + 1;
                 unsigned mn_len = oln - c1 - 1;
                 a64_trim_span(mem, mn_len);
-                if (mn_eq("str") && mn_len > 6 && dev_streq_cstr(mem, 4, "[sp,") && mem[mn_len - 1] == '!' && mem[mn_len - 2] == ']') {
+                if (is64 && mn_eq("str") && mn_len > 6 && dev_streq_cstr(mem, 4, "[sp,") && mem[mn_len - 1] == '!' && mem[mn_len - 2] == ']') {
                     const char* ims = mem + 4;
                     unsigned imn = mn_len - 6;
                     a64_trim_span(ims, imn);
@@ -806,7 +1302,7 @@ struct A64ModuleAsm {
                     words[nwords++] = 0xf8000c00u | (((uint32_t)sv & 0x1ffu) << 12) | (31u << 5) | rt;
                     continue;
                 }
-                if (mn_eq("ldr") && mn_len > 6 && dev_streq_cstr(mem, 5, "[sp],")) {
+                if (is64 && mn_eq("ldr") && mn_len > 6 && dev_streq_cstr(mem, 5, "[sp],")) {
                     const char* ims = mem + 5;
                     unsigned imn = mn_len - 5;
                     a64_trim_span(ims, imn);
@@ -816,6 +1312,32 @@ struct A64ModuleAsm {
                     int64_t sv = (int64_t)uv;
                     if (sv < -256 || sv > 255) return false;
                     words[nwords++] = 0xf8400400u | (((uint32_t)sv & 0x1ffu) << 12) | (31u << 5) | rt;
+                    continue;
+                }
+                // Unsigned scaled offset: `[xN]` or `[xN, #imm]`
+                if (mn_len >= 4 && mem[0] == '[' && mem[mn_len - 1] == ']') {
+                    const char* inner = mem + 1;
+                    unsigned ilen = mn_len - 2;
+                    a64_trim_span(inner, ilen);
+                    unsigned mc = 0;
+                    while (mc < ilen && inner[mc] != ',') ++mc;
+                    unsigned rn = 0;
+                    if (!parse_xreg(inner, mc, true, rn)) return false;
+                    uint64_t off_v = 0;
+                    if (mc < ilen) {
+                        const char* ims = inner + mc + 1;
+                        unsigned imn = ilen - mc - 1;
+                        a64_trim_span(ims, imn);
+                        if (imn < 2 || ims[0] != '#') return false;
+                        if (!a64_eval_u64_expr(ims + 1, imn - 1, off_v)) return false;
+                    }
+                    unsigned shift = is64 ? 3u : 2u;
+                    uint64_t mask = (1ULL << shift) - 1ULL;
+                    if ((off_v & mask) != 0ULL || (off_v >> shift) >= 4096ULL) return false;
+                    uint32_t base = mn_eq("str")
+                        ? (is64 ? 0xf9000000u : 0xb9000000u)
+                        : (is64 ? 0xf9400000u : 0xb9400000u);
+                    words[nwords++] = base | (((uint32_t)(off_v >> shift)) << 10) | (rn << 5) | rt;
                     continue;
                 }
                 return false;
@@ -864,25 +1386,38 @@ struct A64ModuleAsm {
         }
         if (!saw_pop || !end_statement() || !seen_label || nwords == 0) return false;
         for (unsigned fi = 0; fi < nfwd; ++fi)
-            if (fwd[fi].digit != 255) return false;
-        if (!env.cdata_items || env.num_cdata_items >= env.max_cdata_items) return false;
+            if (fwd[fi].num != 0xffffu) return false;
+        unsigned need_items = seen_end_label ? 2u : 1u;
+        if (!env.cdata_items || env.num_cdata_items + need_items > env.max_cdata_items) return false;
+        if (env.num_data_relocs + nrelocs > env.max_data_relocs) return false;
+
+        auto lookup_vis = [&](unsigned s, unsigned n) -> bool {
+            bool glb = false;
+            for (unsigned vi = 0; vi < nvis; ++vi) {
+                if (vis[vi].n == n && dev_streq(text + vis[vi].s, vis[vi].n, text + s, n))
+                    glb = vis[vi].is_global;
+            }
+            return glb;
+        };
 
         uint64_t h = fnv1a_hash(text + lbl_s, lbl_n);
         int sid = tu_find_sym(env, src, env.sym_hash, h, text + lbl_s, lbl_n);
-        bool is_glb = (glb_n == lbl_n && dev_streq(text + glb_s, glb_n, text + lbl_s, lbl_n)) ? sym_is_global : false;
-        uint32_t code_bytes = (nwords - lbl_word) * 4u;
+        bool is_glb = lookup_vis(lbl_s, lbl_n);
+        uint32_t code_bytes = saw_size_dir ? (size_words * 4u)
+                            : saw_type_func ? ((nwords - lbl_word) * 4u) : 0u;
         bool deferred_proto = false;
         if (sid >= 0) {
             SymRec& s = env.syms[sid];
-            if (s.kind != SYM_FUNC || s.is_defined || s.asm_name_len) return false;
+            if ((s.kind != SYM_FUNC && s.kind != SYM_VAR) || s.is_defined || s.asm_name_len) return false;
             // Preserve a deferred prototype (`type_id == UINT32_MAX`, `val == didx`)
             // so `run_deferred_func_decl_dev` still parses its real C signature.
-            if (s.type_id == UINT32_MAX) deferred_proto = true;
+            if (s.kind == SYM_FUNC && s.type_id == UINT32_MAX) deferred_proto = true;
+            if (saw_type_func && s.kind == SYM_VAR && s.type_id == TID_VOID) s.kind = SYM_FUNC;
             s.linkage = is_glb ? LINK_GLOBAL : LINK_STATIC;
             s.section = section;
             s.is_defined = 1;
             s.retain_object = 1;
-            s.elf_size = code_bytes;
+            if (code_bytes) s.elf_size = code_bytes;
         } else {
             // Mark `type_id = TID_VOID` so a subsequent C prototype upgrades it to
             // its exact signature (handling non-void/parameterized prototypes cleanly).
@@ -891,7 +1426,7 @@ struct A64ModuleAsm {
             s.name_off = save(lbl_s, lbl_n);
             if (s.name_off == UINT32_MAX) return false;
             s.name_len = lbl_n;
-            s.kind = SYM_FUNC;
+            s.kind = saw_type_func ? SYM_FUNC : SYM_VAR;
             s.type_id = TID_VOID;
             s.linkage = is_glb ? LINK_GLOBAL : LINK_STATIC;
             s.section = section;
@@ -900,6 +1435,37 @@ struct A64ModuleAsm {
             s.elf_size = code_bytes;
             sid = tu_add_sym(env, env.sym_hash, s);
             if (sid < 0) return false;
+        }
+
+        int end_sid = -1;
+        if (seen_end_label) {
+            uint64_t eh = fnv1a_hash(text + end_lbl_s, end_lbl_n);
+            end_sid = tu_find_sym(env, src, env.sym_hash, eh, text + end_lbl_s, end_lbl_n);
+            bool end_glb = lookup_vis(end_lbl_s, end_lbl_n);
+            if (end_sid >= 0) {
+                SymRec& es = env.syms[end_sid];
+                if ((es.kind != SYM_VAR && es.kind != SYM_FUNC) || es.is_defined || es.asm_name_len) return false;
+                es.linkage = end_glb ? LINK_GLOBAL : LINK_STATIC;
+                es.section = section;
+                es.is_defined = 1;
+                es.retain_object = 1;
+                es.elf_size = 0;
+            } else {
+                SymRec es{};
+                es.name_hash = eh;
+                es.name_off = save(end_lbl_s, end_lbl_n);
+                if (es.name_off == UINT32_MAX) return false;
+                es.name_len = end_lbl_n;
+                es.kind = SYM_VAR;
+                es.type_id = TID_VOID;
+                es.linkage = end_glb ? LINK_GLOBAL : LINK_STATIC;
+                es.section = section;
+                es.is_defined = 1;
+                es.retain_object = 1;
+                es.elf_size = 0;
+                end_sid = tu_add_sym(env, env.sym_hash, es);
+                if (end_sid < 0) return false;
+            }
         }
 
         unsigned total_bytes = nwords * 4u;
@@ -912,10 +1478,21 @@ struct A64ModuleAsm {
             env.data[off + 4u * i + 2u] = (uint8_t)((w >> 16) & 0xFFu);
             env.data[off + 4u * i + 3u] = (uint8_t)((w >> 24) & 0xFFu);
         }
+        for (unsigned ri = 0; ri < nrelocs; ++ri) {
+            uint16_t rt = relocs[ri].rtype;
+            env.data_relocs[env.num_data_relocs++] = RelocRec{
+                off + relocs[ri].word_idx * 4u, relocs[ri].target_sid, 0,
+                (uint8_t)(rt & 0xffu), REL_SYM, section, (uint8_t)(rt >> 8)};
+            env.syms[relocs[ri].target_sid].is_referenced |= 4u;
+        }
         if (max_align > env.custom_secs[cidx].align) env.custom_secs[cidx].align = max_align;
         if (!deferred_proto) env.syms[sid].val = (int64_t)(off + lbl_word * 4u);
         env.cdata_items[env.num_cdata_items++] = CustomDataItem{
             (unsigned)sid, off, total_bytes, max_align, 0u, cidx, {0, 0}};
+        if (seen_end_label) {
+            env.cdata_items[env.num_cdata_items++] = CustomDataItem{
+                (unsigned)end_sid, UINT32_MAX, 0u, 1u, 0u, cidx, {0, 0}};
+        }
         return true;
     }
     __device__ bool parse() {

@@ -363,7 +363,7 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base < env.max_types) {
         uint32_t cached = env.single_threaded ? env.types[base].ptr_tid
                                               : *((const volatile uint32_t*)&env.types[base].ptr_tid);
-        if (cached != UINT32_MAX && cached < env.max_types) {
+        if (cached >= TID_VOIDPTR && cached != UINT32_MAX && cached < env.max_types) {
             if (!env.single_threaded) __threadfence();
             return cached;
         }
@@ -377,7 +377,7 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
         } else {
             __threadfence();
             uint32_t prev = atomicCAS(&env.types[base].ptr_tid, UINT32_MAX, id);
-            if (prev != UINT32_MAX && prev < env.max_types) {
+            if (prev >= TID_VOIDPTR && prev != UINT32_MAX && prev < env.max_types) {
                 __threadfence();
                 return prev;
             }
@@ -521,7 +521,8 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
 
 enum A64VectorOp : uint8_t {
     VQ_EOR, VQ_ADD_4S, VQ_REV32_8H, VQ_SHL_4S, VQ_SRI_4S, VQ_TRN1_4S, VQ_TRN2_4S,
-    VQ_ADD_2D, VQ_MUL_4S, VQ_UZP1_4S, VQ_UZP2_4S, VQ_USHR_2D, VQ_XTN_2D, VQ_SHRN_2D, VQ_UMLAL_2S
+    VQ_ADD_2D, VQ_MUL_4S, VQ_UZP1_4S, VQ_UZP2_4S, VQ_USHR_2D, VQ_XTN_2D, VQ_SHRN_2D, VQ_UMLAL_2S,
+    VQ_EOR3
 };
 
 __device__ inline bool a64_vector_narrows(A64VectorOp op) {

@@ -116,7 +116,7 @@ static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned le
 //   - __put_mem_asm: 1: st[t]r[b|h] %{w,x}0, [%1]\n 2:\n _ASM_EXTABLE_{U,K}ACCESS(1b, %l2)
 //   - load_unaligned_zeropad: 1: ldr %0, %2\n 2:\n _ASM_EXTABLE_LOAD_UNALIGNED_ZEROPAD(1b, 2b, %0, %1)
 struct A64ExtableAsm {
-    enum Kind { Invalid, GetMem, PutMem, LoadZeroPad } kind;
+    enum Kind { Invalid, GetMem, PutMem, LoadZeroPad, FixedInstErr } kind;
     unsigned width;
     uint32_t insn_word;
     uint16_t ex_type;
@@ -151,35 +151,48 @@ struct A64ExtableAsm {
 
         if (!accept("1:")) return false;
         hsp();
-        bool is_store = false, is_unpriv = false;
-        if (accept("ldtr")) { is_store = false; is_unpriv = true; }
+        bool is_store = false, is_unpriv = false, fixed_inst = false;
+        uint32_t raw_word = 0;
+        if (accept(".inst")) {
+            if (i >= len || (text[i] != ' ' && text[i] != '\t')) return false;
+            unsigned ws = i;
+            while (i < len && text[i] != '\n') ++i;
+            const char* wexpr = text + ws;
+            unsigned wlen = i - ws;
+            a64_trim_span(wexpr, wlen);
+            if (!wlen || !a64_eval_u32_expr(wexpr, wlen, raw_word) || !eol()) return false;
+            fixed_inst = true;
+            width = 4;
+        } else if (accept("ldtr")) { is_store = false; is_unpriv = true; }
         else if (accept("ldr")) { is_store = false; is_unpriv = false; }
         else if (accept("sttr")) { is_store = true; is_unpriv = true; }
         else if (accept("str")) { is_store = true; is_unpriv = false; }
         else return false;
 
-        width = 0;
-        if (i < len && text[i] == 'b') { width = 1; ++i; }
-        else if (i < len && text[i] == 'h') { width = 2; ++i; }
-        if (i >= len || (text[i] != ' ' && text[i] != '\t')) return false;
-        hsp();
-
-        // Distinguish load_unaligned_zeropad (`ldr %0, %2`) from get/put (`%{w,x}0, [%1]`).
         bool luz = false;
-        if (!is_store && !is_unpriv && !width && accept("%0") && accept(",") && accept("%2") && eol()) {
-            luz = true;
-            width = 8;
-        } else {
-            if (!accept("%") || i >= len) return false;
-            char rc = text[i++];
-            if (rc == 'w') { if (!width) width = 4; }
-            else if (rc == 'x') { if (width) return false; width = 8; }
-            else return false;
-            if (i >= len || text[i++] != '0' || !accept(",") || !accept("[") || !accept("%1") ||
-                !accept("]") || !eol()) return false;
+        if (!fixed_inst) {
+            width = 0;
+            if (i < len && text[i] == 'b') { width = 1; ++i; }
+            else if (i < len && text[i] == 'h') { width = 2; ++i; }
+            if (i >= len || (text[i] != ' ' && text[i] != '\t')) return false;
+            hsp();
+
+            // Distinguish load_unaligned_zeropad (`ldr %0, %2`) from get/put (`%{w,x}0, [%1]`).
+            if (!is_store && !is_unpriv && !width && accept("%0") && accept(",") && accept("%2") && eol()) {
+                luz = true;
+                width = 8;
+            } else {
+                if (!accept("%") || i >= len) return false;
+                char rc = text[i++];
+                if (rc == 'w') { if (!width) width = 4; }
+                else if (rc == 'x') { if (width) return false; width = 8; }
+                else return false;
+                if (i >= len || text[i++] != '0' || !accept(",") || !accept("[") || !accept("%1") ||
+                    !accept("]") || !eol()) return false;
+            }
         }
 
-        if (is_store || luz) {
+        if (is_store || luz || fixed_inst) {
             if (!accept("2:") || !eol()) return false;
         }
 
@@ -202,12 +215,21 @@ struct A64ExtableAsm {
             !accept(".long") || !accept("(") || !accept("(") || !accept("1b") || !accept(")") ||
             !accept("-") || !accept(".") || !accept(")") || !eol() ||
             !accept(".long") || !accept("(") || !accept("(") ||
-            !accept(luz ? "2b" : "%l2") || !accept(")") ||
+            !accept((luz || fixed_inst) ? "2b" : "%l2") || !accept(")") ||
             !accept("-") || !accept(".") || !accept(")") || !eol()) return false;
 
         unsigned type_v = 0;
         if (!accept(".short") || !accept("(") || !num(type_v) || !accept(")") || !eol()) return false;
-        if (luz) {
+        if (fixed_inst) {
+            if (type_v != 2u && type_v != 3u) return false;
+            if (!accept(".short") || !accept("(") || !accept("(") ||
+                !accept("(") || !accept("(") || !accept(".L__gpr_num_%w0") || !accept(")") ||
+                !accept("<<") || !accept("0") || !accept(")") || !accept("|") ||
+                !accept("(") || !accept("(") || !accept(".L__gpr_num_wzr") || !accept(")") ||
+                !accept("<<") || !accept("5") || !accept(")") || !accept(")") || !accept(")") || !eol())
+                return false;
+            ex_data = (8u << 0) | (31u << 5); // err = w8, zero = wzr
+        } else if (luz) {
             if (type_v != 5u) return false;
             if (!accept(".short") || !accept("(") || !accept("(") ||
                 !accept("(") || !accept("(") || !accept(".L__gpr_num_%0") || !accept(")") ||
@@ -231,13 +253,18 @@ struct A64ExtableAsm {
         hsp();
         if (i != len) return false;
 
-        unsigned size = width == 8 ? 3u : width == 4 ? 2u : width == 2 ? 1u : 0u;
-        if (is_store) {
-            insn_word = (size << 30) | (is_unpriv ? 0x38000868u : 0x39000068u);
-            kind = PutMem;
+        if (fixed_inst) {
+            insn_word = raw_word;
+            kind = FixedInstErr;
         } else {
-            insn_word = (size << 30) | (is_unpriv ? 0x38400868u : 0x39400068u);
-            kind = luz ? LoadZeroPad : GetMem;
+            unsigned size = width == 8 ? 3u : width == 4 ? 2u : width == 2 ? 1u : 0u;
+            if (is_store) {
+                insn_word = (size << 30) | (is_unpriv ? 0x38000868u : 0x39000068u);
+                kind = PutMem;
+            } else {
+                insn_word = (size << 30) | (is_unpriv ? 0x38400868u : 0x39400068u);
+                kind = luz ? LoadZeroPad : GetMem;
+            }
         }
         ex_type = (uint16_t)type_v;
         return true;

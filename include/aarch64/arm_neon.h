@@ -66,6 +66,9 @@ static inline void vst1q_u8(uint8_t *p, uint8x16_t v) {
 static inline void vst1q_u32(uint32_t *p, uint32x4_t v) {
     __builtin_memcpy(p, &v, 16);
 }
+static inline void vst1q_u64(uint64_t *p, uint64x2_t v) {
+    __builtin_memcpy(p, &v, 16);
+}
 static inline uint32x2_t vdup_n_u32(uint32_t x) {
     uint32x2_t v = { ((uint64_t)x << 32) | x };
     return v;

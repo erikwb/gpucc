@@ -1624,7 +1624,7 @@ struct ConstEval {
         uint32_t p = cur.pos;
         // Count nested parentheses, casts and builtins separately from
         // type parser depth. Extra grouping must not change sizeof(T).
-        if (depth + primary_depth > 32) return fail_depth();
+        if (depth + primary_depth > 64) return fail_depth();
         ++primary_depth;
         int64_t v = eval_primary();
         --primary_depth;
@@ -5202,17 +5202,30 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
     p++;
     skip_sep();
 
-    uint32_t lic_s = 0, lic_l = 0, ns_s = 0, ns_l = 0;
+    uint32_t lic_s = 0, lic_l = 0, ns_l = 0;
+    char ns_buf[256];
     if (!match_lit(".asciz") || !parse_qstr(lic_s, lic_l)) return false;
     skip_sep();
-    // Newer kernels terminate the namespace explicitly in a second
-    // .ascii operand. Require the NUL and keep the legacy .asciz form.
+    // Newer kernels terminate the namespace explicitly in a trailing
+    // .ascii operand and may concatenate adjacent literals (e.g.
+    // EXPORT_SYMBOL_FOR_MODULES: `.ascii "module:" "cxl_core" "\0"`).
     if (match_lit(".asciz")) {
-        if (!parse_qstr(ns_s, ns_l)) return false;
+        uint32_t s = 0, l = 0;
+        if (!parse_qstr(s, l) || l > sizeof(ns_buf)) return false;
+        for (uint32_t i = 0; i < l; i++) ns_buf[i] = txt[s + i];
+        ns_l = l;
     } else {
-        if (!match_lit(".ascii") || !parse_qstr(ns_s, ns_l)) return false;
-        skip_ws();
-        if (!match_lit("\"\\0\"")) return false;
+        if (!match_lit(".ascii")) return false;
+        bool saw_part = false, saw_nul = false;
+        while (true) {
+            skip_ws();
+            if (saw_part && match_lit("\"\\0\"")) { saw_nul = true; break; }
+            uint32_t s = 0, l = 0;
+            if (!parse_qstr(s, l) || l > sizeof(ns_buf) - ns_l) return false;
+            for (uint32_t i = 0; i < l; i++) ns_buf[ns_l++] = txt[s + i];
+            saw_part = true;
+        }
+        if (!saw_nul) return false;
     }
     skip_sep();
     if (!match_lit(".balign")) return false;
@@ -5251,7 +5264,7 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
     for (uint32_t i = 0; i < total_sz; i++) env.data[doff + i] = 0;
     for (uint32_t i = 0; i < lic_l; i++) env.data[doff + i] = (uint8_t)txt[lic_s + i];
     env.data[doff + lic_l] = 0;
-    for (uint32_t i = 0; i < ns_l; i++) env.data[doff + lic_l + 1u + i] = (uint8_t)txt[ns_s + i];
+    for (uint32_t i = 0; i < ns_l; i++) env.data[doff + lic_l + 1u + i] = (uint8_t)ns_buf[i];
     env.data[doff + lic_l + 1u + ns_l] = 0;
 
     uint32_t ridx = env.num_data_relocs++;
@@ -5615,6 +5628,8 @@ __device__ inline void run_tu_decl_pass_dev(
                                               __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
                         if (is_empty_stub) {
                             env.syms[sid].is_inline_asm = 3;
+                        } else if (env.syms[sid].is_inline_asm == 3) {
+                            env.syms[sid].is_inline_asm = 0;
                         }
                         if (n_jobs < job_cap_lim) {
                             FuncJob& fj = my_jobs[n_jobs++];
@@ -6179,10 +6194,13 @@ static __device__ __noinline__ void warp_exec_int_expr_array(
         if (lane < batch_n) {
             uint32_t es = ws.elem_s[lane];
             uint32_t ee = ws.elem_e[lane];
+            FieldRec local_f[32];
             DeclScratchHdr dsh{};
+            dsh.fbuf         = local_f;
+            dsh.field_cap    = 32u;
             dsh.deferred_arr = all_deferred;
             dsh.is_hdr_only  = 1u;
-            TokCursor ec{&ts, es, ee, all_deferred ? &dsh : nullptr};
+            TokCursor ec{&ts, es, ee, &dsh};
             ConstEval cev{ec, env, 1, nullptr};
             if (!cev.try_fast_eval_int_const(val, false) || ec.pos != ee) {
                 ec.pos = es;
@@ -6269,7 +6287,7 @@ static __device__ __noinline__ void warp_exec_general_braced_array(
     const TokenStreamSoA& ts,
     TuEnv& env,
     WarpDeclSmem& ws,
-    DeclScratch* dscr,
+    DeclScratchHdr* dscr,
     uint32_t lane,
     bool keep_mt = false,
     DeferredFuncDecl* all_deferred = nullptr,
@@ -6422,7 +6440,7 @@ static __device__ __noinline__ void warp_exec_general_braced_array(
                         else if (qk == TK_RBRACK) brd--;
                         if (brd > 0) q++;
                     }
-                    TokCursor ic{&ts, p_cur + 1u, q, nullptr};
+                    TokCursor ic{&ts, p_cur + 1u, q, dscr};
                     cur_idx = (uint32_t)parse_const_expr(ic, env, 0);
                     p_cur = q + 2u;
                 }
@@ -6452,10 +6470,13 @@ static __device__ __noinline__ void warp_exec_general_braced_array(
         if (lane < batch_n) {
             uint32_t eidx = ws.fb_ntok[lane];
             if (eidx < eff_alen) {
+                FieldRec local_f[32];
                 DeclScratchHdr dsh{};
+                dsh.fbuf         = local_f;
+                dsh.field_cap    = 32u;
                 dsh.deferred_arr = all_deferred;
                 dsh.is_hdr_only  = 1u;
-                TokCursor ec{&ts, ws.elem_s[lane], ws.elem_e[lane] + 1u, all_deferred ? &dsh : nullptr};
+                TokCursor ec{&ts, ws.elem_s[lane], ws.elem_e[lane] + 1u, &dsh};
                 emit_global_init(ec, env, eff_doff + eidx * esz, etid, 1, vsec);
             }
         }
@@ -6781,10 +6802,13 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                 if (brd != 0 || q + 2u >= ee || __ldg(kinds + q + 1u) != TK_ASSIGN) {
                     lane_ok = false;
                 } else {
+                    FieldRec local_f[32];
                     DeclScratchHdr dsh{};
+                    dsh.fbuf         = local_f;
+                    dsh.field_cap    = 32u;
                     dsh.deferred_arr = all_deferred;
                     dsh.is_hdr_only  = 1u;
-                    TokCursor ic{&ts, es + 1u, q, all_deferred ? &dsh : nullptr};
+                    TokCursor ic{&ts, es + 1u, q, &dsh};
                     ConstEval icev{ic, env, 1, nullptr};
                     int64_t iv = 0;
                     if (!icev.try_fast_eval_int_const(iv, false) || ic.pos != q) {
@@ -6797,7 +6821,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                         my_idx = (uint32_t)iv;
                         my_vs  = q + 2u;
                         if (submode == 0u) {
-                            TokCursor vc{&ts, my_vs, ee, all_deferred ? &dsh : nullptr};
+                            TokCursor vc{&ts, my_vs, ee, &dsh};
                             ConstEval vcev{vc, env, 1, nullptr};
                             if (!vcev.try_fast_eval_int_const(my_val, false) || vc.pos != ee) {
                                 vc.pos = my_vs;
@@ -7287,10 +7311,13 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
     DeferredFuncDecl* all_deferred = nullptr,
     uint32_t* out_mode_fb = nullptr)
 {
+    FieldRec local_f[32];
     DeclScratchHdr dsh{};
+    dsh.fbuf         = local_f;
+    dsh.field_cap    = 32u;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
-    void* dsh_ptr = all_deferred ? (void*)&dsh : nullptr;
+    void* dsh_ptr = (void*)&dsh;
     const TypeRec& vt = env.types[di.decl_tid];
     // Multi-warp pre-validated positional braced-array slice (pad[0] == 1): run 32-lane general braced array directly!
     if (di.pad[0] == 1u && vt.kind == TY_ARRAY) {
@@ -7303,7 +7330,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
             ws.out_ok = 0u; ws.out_count = 0u;
         }
         __syncwarp();
-        warp_exec_general_braced_array(ts, env, ws, nullptr, lane, true, all_deferred, true);
+        warp_exec_general_braced_array(ts, env, ws, &dsh, lane, true, all_deferred, true);
         if (lane == 0 && out_mode_fb) *out_mode_fb = (6u << 8) | 0u;
         __syncwarp();
         if (lane == 0) { ws.p0 = di.lbrace; ws.p1 = di.rbrace; }
@@ -7427,13 +7454,13 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                     actual_mode = 6u;
                     if (lane == 0) { ws.p4 = et.size; ws.p5 = vt.base; ws.out_ok = 0u; }
                     __syncwarp();
-                    warp_exec_general_braced_array(ts, env, ws, nullptr, lane, true, all_deferred);
+                    warp_exec_general_braced_array(ts, env, ws, &dsh, lane, true, all_deferred);
                     __syncwarp();
                     if (ws.out_ok) { done = true; need_ref = true; }
                 }
             }
         } else if (mode == 6u) {
-            warp_exec_general_braced_array(ts, env, ws, nullptr, lane, true, all_deferred);
+            warp_exec_general_braced_array(ts, env, ws, &dsh, lane, true, all_deferred);
             __syncwarp();
             if (ws.out_ok) { done = true; need_ref = true; }
         }
@@ -7709,6 +7736,8 @@ __device__ inline void warp_flush_func_batch_inline(
                                 uint32_t jlim = (is_si && max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : max_jobs_per_tu;
                                 if (!(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
                                     env.syms[s].is_inline_asm = 3;
+                                } else if (env.syms[s].is_inline_asm == 3) {
+                                    env.syms[s].is_inline_asm = 0;
                                 }
                                 uint32_t jslot = UINT32_MAX;
                                 if (io_n_jobs < jlim) {
@@ -9382,11 +9411,14 @@ static __device__ __noinline__ void run_deferred_func_decl_slow(
     DeferredFuncDecl* all_deferred = nullptr)
 {
     FuncParamRec local_p[A64_MAX_ARGS];
+    FieldRec local_f[32];
     DeclScratchHdr dsh{};
     dsh.field_sp     = 0;
     dsh.param_sp     = 0;
     dsh.pbuf         = local_p;
     dsh.param_cap    = A64_MAX_ARGS;
+    dsh.fbuf         = local_f;
+    dsh.field_cap    = 32u;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
     TokCursor cur{&ts, df.start_pos, df.end_pos, &dsh};
@@ -11057,6 +11089,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 bool is_empty_stub = (!(dflags & SF_WEAK) && tlen == 2 &&
                                                       __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
                                 if (is_empty_stub) env.syms[sid].is_inline_asm = 3;
+                                else if (env.syms[sid].is_inline_asm == 3) env.syms[sid].is_inline_asm = 0;
                                 if (n_jobs < job_cap_lim) {
                                     FuncJob& fj = my_jobs[n_jobs++];
                                     fj.tu_id = td.tu_id; fj.sym_id = (uint32_t)sid; fj.type_id = decl_tid;
@@ -11568,7 +11601,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                 n_decls_tot += ws.out_extra0;
             }
         }
-        else if (cmd == 6u) warp_exec_general_braced_array(ts, env, ws, dscr, lane);
+        else if (cmd == 6u) warp_exec_general_braced_array(ts, env, ws, (DeclScratchHdr*)dscr, lane);
         else if (cmd == 7u) warp_exec_str_ptr_array(ts, env, ws, lane);
         else if (cmd == 8u) warp_exec_count_flat_array(ts, ws, lane);
         else if (cmd == 9u) {
