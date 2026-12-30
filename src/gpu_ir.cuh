@@ -223,8 +223,8 @@ struct X64IrRec {
     __device__ void a64_vector_op(A64VectorOp op, unsigned shift=0) {
         emit_ir(IR_A64_VECTOR, op, 0, shift);
     }
-    __device__ void a64_system(uint32_t word, unsigned site = 0) {
-        emit_ir(IR_A64_SYSTEM, 0, 0, word, site);
+    __device__ void a64_system(uint32_t word, unsigned site = 0, uint8_t is_alt = 0) {
+        emit_ir(IR_A64_SYSTEM, is_alt, 0, word, site);
     }
     __device__ uint32_t a64_jump_label(bool branch, unsigned site) {
         return emit_ir(IR_A64_JUMP_LABEL,branch,0,UINT32_MAX,site);

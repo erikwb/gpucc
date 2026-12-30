@@ -1,21 +1,35 @@
 #pragma once
 #include "gpu_types.cuh"
+#include "gpu_a64_alt_parse.cuh"
 
-// A Linux static key selects a single, runtime-patchable NOP or B.
-// Keep the instruction and its alternate edge together through lowering.
+// A Linux static key or arm64 alternative site.
+// capability == 0: static key (__jump_table).
+// capability & 0x8000: callback alternative (ALTERNATIVE_CB, alt_len = 0).
+// capability & 0x10000: inline alternative (replacement words emitted at alt_pc
+//                       at the end of the function in the same section).
+// capability & 0x20000: asm-goto inline branch replacement (`b target` at alt_pc).
+// capability & 0x40000: Linux __ex_table entry (type = capability & 0xffff,
+//                       data = addend & 0xffff; alt_words[0] = faulting insn).
 struct A64JumpSite {
     uint32_t key, addend, pc, target, next;
-    uint32_t capability; // 0 for a static key, otherwise ARM64_CB_BIT | capability
+    uint32_t capability;
+    uint32_t alt_pc;
+    uint8_t  orig_len, alt_len;
+    uint16_t pad;
+    uint32_t alt_words[6];
 };
 
 __device__ inline A64JumpSite& a64_jump_site(const TuEnv& env, unsigned id) {
     return *reinterpret_cast<A64JumpSite*>(env.asm_text + id - 1);
 }
 
-// Require the complete arm64 jump-label template. Do not accept additional
-// instructions, alternate expressions, a second label or different flags.
+// Require the complete arm64 jump-label or alternative-branch template. Do not
+// accept additional instructions, alternate expressions, a second label or
+// different flags.
 static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned length,
-                                                  const char* name, unsigned size, bool& branch, bool alternative = false) {
+                                                  const char* name, unsigned size, bool& branch,
+                                                  bool alternative = false, bool* inline_alt = nullptr) {
+    if (inline_alt) *inline_alt = false;
     unsigned i=0;
     auto space = [&]() {
         while (i<length && (text[i]==' ' || text[i]=='\t')) ++i;
@@ -27,32 +41,60 @@ static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned le
         i=j;
         return true;
     };
+    auto label_in = [&](const char* s, unsigned n) -> bool {
+        unsigned p = 0;
+        while (p < n && (s[p] == ' ' || s[p] == '\t')) ++p;
+        if (p + 2 > n || s[p] != 'b' || (s[p + 1] != ' ' && s[p + 1] != '\t')) return false;
+        p += 1;
+        while (p < n && (s[p] == ' ' || s[p] == '\t')) ++p;
+        if (p + 3 + size + 1 > n || s[p] != '%' || s[p + 1] != 'l' || s[p + 2] != '[') return false;
+        p += 3;
+        if (!dev_streq(s + p, size, name, size)) return false;
+        p += size;
+        if (p >= n || s[p++] != ']') return false;
+        while (p < n && (s[p] == ' ' || s[p] == '\t')) ++p;
+        return p == n;
+    };
     auto label = [&]() {
         if (!accept("%l[") || i+size>=length) return false;
         for (unsigned j=0; j<size; ++j) if (text[i++]!=name[j]) return false;
         return text[i++]==']';
     };
-    // Linux arm64 callback alternative. The original instruction is a
-    // branch and the callback replaces it with a NOP if the cap is set.
-    // This template has no replacement instruction bytes.
+    // Linux arm64 callback or inline-replacement alternative.
     if (alternative) {
         branch = true;
-        if (!accept("661:") || !accept("\n") || !accept("b") || !label() ||
-            !accept("\n") || !accept("662:") || !accept("\n") ||
-            !accept(".pushsection") || !accept(".altinstructions") || !accept(",") ||
-            !accept("\"a\"") || !accept("\n") ||
-            !accept(".word") || !accept("661b") || !accept("-") || !accept(".") || !accept("\n") ||
-            !accept(".word") || !accept("alt_cb_patch_nops") || !accept("-") || !accept(".") || !accept("\n") ||
-            !accept(".hword") || !accept("(") || !accept("1") || !accept("<<") || !accept("15") ||
-            !accept(")") || !accept("|") || !accept("(") || !accept("%[cpucap]") ||
-            !accept(")") || !accept("\n") ||
-            !accept(".byte") || !accept("662b-661b") || !accept("\n") ||
-            !accept(".byte") || !accept("664f-663f") || !accept("\n") ||
-            !accept(".popsection") || !accept("\n") || !accept("663:") ||
-            !accept("\n") || !accept("664:")) return false;
-        accept("\n");
-        space();
-        return i==length;
+        if (accept("661:") && accept("\n") && accept("b") && label() &&
+            accept("\n") && accept("662:") && accept("\n") &&
+            accept(".pushsection") && accept(".altinstructions") && accept(",") &&
+            accept("\"a\"") && accept("\n") &&
+            accept(".word") && accept("661b") && accept("-") && accept(".") && accept("\n") &&
+            accept(".word") && accept("alt_cb_patch_nops") && accept("-") && accept(".") && accept("\n") &&
+            accept(".hword") && accept("(") && accept("1") && accept("<<") && accept("15") &&
+            accept(")") && accept("|") && accept("(") && accept("%[cpucap]") &&
+            accept(")") && accept("\n") &&
+            accept(".byte") && accept("662b-661b") && accept("\n") &&
+            accept(".byte") && accept("664f-663f") && accept("\n") &&
+            accept(".popsection") && accept("\n") && accept("663:") &&
+            accept("\n") && accept("664:")) {
+            accept("\n");
+            space();
+            if (i == length) return true;
+        }
+        unsigned pos = 0;
+        A64AltBlock blk = a64_split_alternative(text, length, pos);
+        if (!blk.ok || pos != length || !dev_streq_cstr(blk.cap_s, blk.cap_n, "%[cpucap]"))
+            return false;
+        if (dev_streq_cstr(blk.old_s, blk.old_n, "nop") && label_in(blk.new_s, blk.new_n)) {
+            branch = false;
+            if (inline_alt) *inline_alt = true;
+            return true;
+        }
+        if (label_in(blk.old_s, blk.old_n) && dev_streq_cstr(blk.new_s, blk.new_n, "nop")) {
+            branch = true;
+            if (inline_alt) *inline_alt = true;
+            return true;
+        }
+        return false;
     }
     if (!accept("1:")) return false;
     branch=accept("b");
@@ -68,3 +110,136 @@ static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned le
     space();
     return i==length;
 }
+
+// Parse Linux arm64 __DEFINE_ASM_GPR_NUMS + __ASM_EXTABLE_RAW templates:
+//   - __get_mem_asm: 1: ld[t]r[b|h] %{w,x}0, [%1]\n _ASM_EXTABLE_{U,K}ACCESS(1b, %l2)
+//   - __put_mem_asm: 1: st[t]r[b|h] %{w,x}0, [%1]\n 2:\n _ASM_EXTABLE_{U,K}ACCESS(1b, %l2)
+//   - load_unaligned_zeropad: 1: ldr %0, %2\n 2:\n _ASM_EXTABLE_LOAD_UNALIGNED_ZEROPAD(1b, 2b, %0, %1)
+struct A64ExtableAsm {
+    enum Kind { Invalid, GetMem, PutMem, LoadZeroPad } kind;
+    unsigned width;
+    uint32_t insn_word;
+    uint16_t ex_type;
+    uint16_t ex_data;
+
+    __device__ __noinline__ bool parse(const char* text, unsigned len) {
+        unsigned i = 0;
+        auto hsp = [&]() { while (i < len && (text[i] == ' ' || text[i] == '\t')) ++i; };
+        auto accept = [&](const char* s) {
+            hsp();
+            unsigned j = i;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            i = j;
+            return true;
+        };
+        auto eol = [&]() {
+            hsp();
+            if (i < len && text[i] == '\n') { ++i; return true; }
+            return false;
+        };
+        auto num = [&](unsigned& out) {
+            hsp();
+            if (i >= len || text[i] < '0' || text[i] > '9') return false;
+            unsigned v = 0;
+            while (i < len && text[i] >= '0' && text[i] <= '9') {
+                v = v * 10u + (unsigned)(text[i++] - '0');
+                if (v > 65535u) return false;
+            }
+            out = v;
+            return true;
+        };
+
+        if (!accept("1:")) return false;
+        hsp();
+        bool is_store = false, is_unpriv = false;
+        if (accept("ldtr")) { is_store = false; is_unpriv = true; }
+        else if (accept("ldr")) { is_store = false; is_unpriv = false; }
+        else if (accept("sttr")) { is_store = true; is_unpriv = true; }
+        else if (accept("str")) { is_store = true; is_unpriv = false; }
+        else return false;
+
+        width = 0;
+        if (i < len && text[i] == 'b') { width = 1; ++i; }
+        else if (i < len && text[i] == 'h') { width = 2; ++i; }
+        if (i >= len || (text[i] != ' ' && text[i] != '\t')) return false;
+        hsp();
+
+        // Distinguish load_unaligned_zeropad (`ldr %0, %2`) from get/put (`%{w,x}0, [%1]`).
+        bool luz = false;
+        if (!is_store && !is_unpriv && !width && accept("%0") && accept(",") && accept("%2") && eol()) {
+            luz = true;
+            width = 8;
+        } else {
+            if (!accept("%") || i >= len) return false;
+            char rc = text[i++];
+            if (rc == 'w') { if (!width) width = 4; }
+            else if (rc == 'x') { if (width) return false; width = 8; }
+            else return false;
+            if (i >= len || text[i++] != '0' || !accept(",") || !accept("[") || !accept("%1") ||
+                !accept("]") || !eol()) return false;
+        }
+
+        if (is_store || luz) {
+            if (!accept("2:") || !eol()) return false;
+        }
+
+        // Verify __DEFINE_ASM_GPR_NUMS verbatim.
+        if (!accept(".irp") || !accept("num")) return false;
+        for (unsigned k = 0; k <= 30; ++k) {
+            unsigned v = 0;
+            if (!accept(",") || !num(v) || v != k) return false;
+        }
+        if (!eol() ||
+            !accept(".equ") || !accept(".L__gpr_num_x\\num,") || !accept("\\num") || !eol() ||
+            !accept(".equ") || !accept(".L__gpr_num_w\\num,") || !accept("\\num") || !eol() ||
+            !accept(".endr") || !eol() ||
+            !accept(".equ") || !accept(".L__gpr_num_xzr,") || !accept("31") || !eol() ||
+            !accept(".equ") || !accept(".L__gpr_num_wzr,") || !accept("31") || !eol()) return false;
+
+        // Verify __ASM_EXTABLE_RAW.
+        if (!accept(".pushsection") || !accept("__ex_table") || !accept(",") || !accept("\"a\"") || !eol() ||
+            !accept(".align") || !accept("2") || !eol() ||
+            !accept(".long") || !accept("(") || !accept("(") || !accept("1b") || !accept(")") ||
+            !accept("-") || !accept(".") || !accept(")") || !eol() ||
+            !accept(".long") || !accept("(") || !accept("(") ||
+            !accept(luz ? "2b" : "%l2") || !accept(")") ||
+            !accept("-") || !accept(".") || !accept(")") || !eol()) return false;
+
+        unsigned type_v = 0;
+        if (!accept(".short") || !accept("(") || !num(type_v) || !accept(")") || !eol()) return false;
+        if (luz) {
+            if (type_v != 5u) return false;
+            if (!accept(".short") || !accept("(") || !accept("(") ||
+                !accept("(") || !accept("(") || !accept(".L__gpr_num_%0") || !accept(")") ||
+                !accept("<<") || !accept("0") || !accept(")") || !accept("|") ||
+                !accept("(") || !accept("(") || !accept(".L__gpr_num_%1") || !accept(")") ||
+                !accept("<<") || !accept("5") || !accept(")") || !accept(")") || !accept(")") || !eol())
+                return false;
+            ex_data = (8u << 0) | (3u << 5); // data = x8, addr = x3
+        } else {
+            if (type_v != 2u && type_v != 3u) return false;
+            if (!accept(".short") || !accept("(") || !accept("(") ||
+                !accept("(") || !accept("(") || !accept(".L__gpr_num_wzr") || !accept(")") ||
+                !accept("<<") || !accept("0") || !accept(")") || !accept("|") ||
+                !accept("(") || !accept("(") || !accept(".L__gpr_num_wzr") || !accept(")") ||
+                !accept("<<") || !accept("5") || !accept(")") || !accept(")") || !accept(")") || !eol())
+                return false;
+            ex_data = (31u << 0) | (31u << 5); // wzr, wzr
+        }
+        if (!accept(".popsection")) return false;
+        eol();
+        hsp();
+        if (i != len) return false;
+
+        unsigned size = width == 8 ? 3u : width == 4 ? 2u : width == 2 ? 1u : 0u;
+        if (is_store) {
+            insn_word = (size << 30) | (is_unpriv ? 0x38000868u : 0x39000068u);
+            kind = PutMem;
+        } else {
+            insn_word = (size << 30) | (is_unpriv ? 0x38400868u : 0x39400068u);
+            kind = luz ? LoadZeroPad : GetMem;
+        }
+        ex_type = (uint16_t)type_v;
+        return true;
+    }
+};

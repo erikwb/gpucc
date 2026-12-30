@@ -1266,7 +1266,8 @@ struct ConstEval {
                 }
                 return false;
             } else if (tk == TK_SIZEOF || tk == TK_ALIGNOF || tk == TK_BUILTIN_OFFSETOF ||
-                       tk == TK_BUILTIN_TYPES_COMPAT || tk == TK_BUILTIN_CONSTANT_P) {
+                       tk == TK_BUILTIN_TYPES_COMPAT || tk == TK_BUILTIN_CONSTANT_P ||
+                       tk == TK_TYPEOF) {
                 if (p + 1 < arg_e && cur.kinds[p + 1] == TK_LPAREN) {
                     int d = 1; p += 2;
                     while (p < arg_e && d > 0) {
@@ -1484,6 +1485,66 @@ struct ConstEval {
             cur.match(TK_RPAREN);
             last_ct = 0;
             return ty_are_compatible(env, t1, t2) ? 1 : 0;
+        }
+        if (k == TK_GENERIC) {
+            cur.pos++;
+            if (cur.match(TK_LPAREN)) {
+                uint32_t ctrl_s = cur.pos;
+                int pd = 0, bd = 0;
+                while (cur.pos < cur.end) {
+                    uint8_t tk = cur.kind();
+                    if (tk == TK_LPAREN) pd++;
+                    else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                    else if (tk == TK_LBRACE) bd++;
+                    else if (tk == TK_RBRACE) { if (bd > 0) bd--; }
+                    else if (tk == TK_COMMA && pd == 0 && bd == 0) break;
+                    cur.pos++;
+                }
+                uint32_t ctrl_e = cur.pos;
+                TokCursor csub{cur.ts, ctrl_s, ctrl_e, cur.dscr};
+                uint32_t ctrl_tid = resolve_expr_type_id(csub, env, ltabs, depth + 1);
+                if (ctrl_tid != UINT32_MAX) ctrl_tid = ty_decay(env, ctrl_tid);
+                cur.match(TK_COMMA);
+                uint32_t ms = UINT32_MAX, me = UINT32_MAX, ds = UINT32_MAX, de = UINT32_MAX;
+                while (cur.pos < cur.end && cur.kind() != TK_RPAREN) {
+                    bool is_def = cur.match(TK_DEFAULT);
+                    uint32_t ctid = TID_VOID;
+                    if (!is_def) ctid = parse_type_name(cur, env, depth + 1, ltabs);
+                    cur.match(TK_COLON);
+                    uint32_t es = cur.pos;
+                    pd = 0; bd = 0;
+                    while (cur.pos < cur.end) {
+                        uint8_t tk = cur.kind();
+                        if (tk == TK_LPAREN) pd++;
+                        else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                        else if (tk == TK_LBRACE) bd++;
+                        else if (tk == TK_RBRACE) { if (bd > 0) bd--; }
+                        else if (tk == TK_COMMA && pd == 0 && bd == 0) break;
+                        cur.pos++;
+                    }
+                    uint32_t ee = cur.pos;
+                    if (is_def) { ds = es; de = ee; }
+                    else if (ms == UINT32_MAX && ctrl_tid != UINT32_MAX && ty_are_compatible(env, ctrl_tid, ctid)) {
+                        ms = es; me = ee;
+                    }
+                    if (!cur.match(TK_COMMA)) break;
+                }
+                cur.match(TK_RPAREN);
+                uint32_t ps = (ms != UINT32_MAX) ? ms : ds;
+                uint32_t pe = (ms != UINT32_MAX) ? me : de;
+                if (ps != UINT32_MAX && ps < pe) {
+                    TokCursor bsub{cur.ts, ps, pe, cur.dscr};
+                    ConstEval bev{bsub, env, depth + 1, ltabs};
+                    int64_t bv = bev.eval_cond();
+                    last_ct = bev.last_ct;
+                    if (bev.failed || bsub.pos != pe) failed = true;
+                    if (bev.exhausted) exhausted = true;
+                    return bv;
+                }
+            }
+            failed = true;
+            last_ct = 0;
+            return 0;
         }
         if (k == TK_BUILTIN_CHOOSE_EXPR) {
             cur.pos++; cur.match(TK_LPAREN);
@@ -4112,6 +4173,110 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     GlobalInitVal res{};
     if (depth > 20) return res;
 
+    // Handle top-level ternary `cond ? e1 : e2` BEFORE stripping partial left-subexpression parens,
+    // so relocatable symbol addresses survive (e.g. Linux `OF_DECLARE_2`/`IRQCHIP_DECLARE` and `1 ? &sym : NULL`).
+    {
+        uint32_t expr_s = cur.pos, expr_end = cur.end;
+        int pd = 0, bd = 0, sd = 0;
+        for (uint32_t p = expr_s; p < cur.end; p++) {
+            uint8_t tk = __ldg(cur.kinds + p);
+            if (tk == TK_LPAREN) pd++;
+            else if (tk == TK_RPAREN) { if (pd == 0) { expr_end = p; break; } pd--; }
+            else if (tk == TK_LBRACE) bd++;
+            else if (tk == TK_RBRACE) { if (bd == 0) { expr_end = p; break; } bd--; }
+            else if (tk == TK_LBRACK) sd++;
+            else if (tk == TK_RBRACK) { if (sd == 0) { expr_end = p; break; } sd--; }
+            else if (pd == 0 && bd == 0 && sd == 0 && (tk == TK_COMMA || tk == TK_SEMI)) {
+                expr_end = p; break;
+            }
+        }
+        uint32_t s = expr_s, e = expr_end;
+        while (s + 1 < e && cur.kinds[s] == TK_LPAREN && cur.kinds[e - 1] == TK_RPAREN) {
+            int d = 0; bool enc = true;
+            for (uint32_t k = s; k < e - 1; k++) {
+                if (cur.kinds[k] == TK_LPAREN) d++;
+                else if (cur.kinds[k] == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
+            }
+            if (enc) { s++; e--; } else break;
+        }
+        uint32_t q_pos = UINT32_MAX, c_pos = UINT32_MAX;
+        pd = bd = sd = 0;
+        int qd = 0;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t tk = __ldg(cur.kinds + p);
+            if (tk == TK_LPAREN) pd++;
+            else if (tk == TK_RPAREN) { if (pd > 0) pd--; }
+            else if (tk == TK_LBRACE) bd++;
+            else if (tk == TK_RBRACE) { if (bd > 0) bd--; }
+            else if (tk == TK_LBRACK) sd++;
+            else if (tk == TK_RBRACK) { if (sd > 0) sd--; }
+            else if (pd == 0 && bd == 0 && sd == 0) {
+                if (tk == TK_QUEST) { if (q_pos == UINT32_MAX) q_pos = p; else qd++; }
+                else if (tk == TK_COLON && q_pos != UINT32_MAX) {
+                    if (qd == 0 && c_pos == UINT32_MAX) c_pos = p;
+                    else if (qd > 0) qd--;
+                }
+            }
+        }
+        if (q_pos != UINT32_MAX && c_pos != UINT32_MAX) {
+            bool cond_true = false;
+            TokCursor cc{cur.ts, s, q_pos, cur.dscr};
+            ConstEval cev{cc, env, depth + 1, ltabs};
+            int64_t cv = cev.eval_cond();
+            if (!cev.failed && cc.pos == q_pos) {
+                cond_true = (cv != 0);
+            } else {
+                // Support `((sym_expr) == NULL)` / `((sym_expr) != NULL)` (Linux `OF_DECLARE_2`).
+                uint32_t cs = s, ce = q_pos;
+                while (cs + 1 < ce && cur.kinds[cs] == TK_LPAREN && cur.kinds[ce - 1] == TK_RPAREN) {
+                    int d = 0; bool enc = true;
+                    for (uint32_t k = cs; k < ce - 1; k++) {
+                        if (cur.kinds[k] == TK_LPAREN) d++;
+                        else if (cur.kinds[k] == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
+                    }
+                    if (enc) { cs++; ce--; } else break;
+                }
+                uint32_t cmp_pos = UINT32_MAX;
+                uint8_t cmp_op = 0;
+                int cpd = 0, cbd = 0, csd = 0;
+                for (uint32_t p = cs; p < ce; p++) {
+                    uint8_t tk = __ldg(cur.kinds + p);
+                    if (tk == TK_LPAREN) cpd++;
+                    else if (tk == TK_RPAREN) { if (cpd > 0) cpd--; }
+                    else if (tk == TK_LBRACE) cbd++;
+                    else if (tk == TK_RBRACE) { if (cbd > 0) cbd--; }
+                    else if (tk == TK_LBRACK) csd++;
+                    else if (tk == TK_RBRACK) { if (csd > 0) csd--; }
+                    else if (cpd == 0 && cbd == 0 && csd == 0 && (tk == TK_EQ || tk == TK_NE)) {
+                        cmp_pos = p; cmp_op = tk; break;
+                    }
+                }
+                if (cmp_pos != UINT32_MAX) {
+                    TokCursor lc{cur.ts, cs, cmp_pos, cur.dscr};
+                    TokCursor rc{cur.ts, cmp_pos + 1, ce, cur.dscr};
+                    GlobalInitVal lv = eval_global_scalar_init(lc, env, depth + 1, ltabs);
+                    GlobalInitVal rv = eval_global_scalar_init(rc, env, depth + 1, ltabs);
+                    bool eq = (lv.has_reloc == rv.has_reloc) &&
+                              (!lv.has_reloc ? (lv.ival == rv.ival)
+                                             : (lv.reloc_tkind == rv.reloc_tkind &&
+                                                lv.reloc_target == rv.reloc_target &&
+                                                lv.ival == rv.ival));
+                    cond_true = (cmp_op == TK_EQ) ? eq : !eq;
+                } else {
+                    TokCursor gc{cur.ts, cs, ce, cur.dscr};
+                    GlobalInitVal gv = eval_global_scalar_init(gc, env, depth + 1, ltabs);
+                    cond_true = gv.has_reloc || gv.ival != 0;
+                }
+            }
+            uint32_t bs = cond_true ? ((q_pos + 1 < c_pos) ? (q_pos + 1) : s) : (c_pos + 1);
+            uint32_t be = cond_true ? ((q_pos + 1 < c_pos) ? c_pos : q_pos) : e;
+            TokCursor bc{cur.ts, bs, be, cur.dscr};
+            res = eval_global_scalar_init(bc, env, depth + 1, ltabs);
+            cur.pos = expr_end;
+            return res;
+        }
+    }
+
     // Strip leading casts like (void*)0 or (const char*)"foo" or ((void *)&sysctl_vals[1]) AND grouping parens!
     uint32_t outer_save = cur.pos;
     int outer_parens = 0;
@@ -4128,6 +4293,63 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         }
         cur.pos++;
         outer_parens++;
+    }
+
+    // Handle C11 `_Generic(ctrl, T1: e1, ..., default: ed)` in global initializers
+    // (e.g. Linux `NS_COMMON_INIT(init_user_ns)`).
+    if (cur.kind() == TK_GENERIC) {
+        cur.pos++;
+        if (cur.match(TK_LPAREN)) {
+            uint32_t ctrl_s = cur.pos;
+            int pd = 0, bd = 0;
+            while (cur.pos < cur.end) {
+                uint8_t tk = cur.kind();
+                if (tk == TK_LPAREN) pd++;
+                else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                else if (tk == TK_LBRACE) bd++;
+                else if (tk == TK_RBRACE) { if (bd > 0) bd--; }
+                else if (tk == TK_COMMA && pd == 0 && bd == 0) break;
+                cur.pos++;
+            }
+            uint32_t ctrl_e = cur.pos;
+            TokCursor csub{cur.ts, ctrl_s, ctrl_e, cur.dscr};
+            uint32_t ctrl_tid = resolve_expr_type_id(csub, env, ltabs, depth + 1);
+            if (ctrl_tid != UINT32_MAX) ctrl_tid = ty_decay(env, ctrl_tid);
+            cur.match(TK_COMMA);
+            uint32_t ms = UINT32_MAX, me = UINT32_MAX, ds = UINT32_MAX, de = UINT32_MAX;
+            while (cur.pos < cur.end && cur.kind() != TK_RPAREN) {
+                bool is_def = cur.match(TK_DEFAULT);
+                uint32_t ctid = TID_VOID;
+                if (!is_def) ctid = parse_type_name(cur, env, depth + 1, ltabs);
+                cur.match(TK_COLON);
+                uint32_t es = cur.pos;
+                pd = 0; bd = 0;
+                while (cur.pos < cur.end) {
+                    uint8_t tk = cur.kind();
+                    if (tk == TK_LPAREN) pd++;
+                    else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                    else if (tk == TK_LBRACE) bd++;
+                    else if (tk == TK_RBRACE) { if (bd > 0) bd--; }
+                    else if (tk == TK_COMMA && pd == 0 && bd == 0) break;
+                    cur.pos++;
+                }
+                uint32_t ee = cur.pos;
+                if (is_def) { ds = es; de = ee; }
+                else if (ms == UINT32_MAX && ctrl_tid != UINT32_MAX && ty_are_compatible(env, ctrl_tid, ctid)) {
+                    ms = es; me = ee;
+                }
+                if (!cur.match(TK_COMMA)) break;
+            }
+            cur.match(TK_RPAREN);
+            while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
+            uint32_t ps = (ms != UINT32_MAX) ? ms : ds;
+            uint32_t pe = (ms != UINT32_MAX) ? me : de;
+            if (ps != UINT32_MAX && ps < pe) {
+                TokCursor bsub{cur.ts, ps, pe, cur.dscr};
+                return eval_global_scalar_init(bsub, env, depth + 1, ltabs);
+            }
+            return res;
+        }
     }
 
     if (cur.kind() == TK_STR) {

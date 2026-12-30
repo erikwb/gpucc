@@ -468,6 +468,8 @@ struct A64Emitter {
         case IR_SETCC: emit(0x1a9f07e0 | (cond(x)^1)<<12 | s); break;
         case IR_A64_JUMP_LABEL: {
             if (!o.aux || o.imm>=fm.ir_len) { error=-104; break; }
+            const A64JumpSite& site = a64_jump_site(*env, o.aux);
+            if (site.capability & 0x40000u) { emit(site.alt_words[0]); break; }
             int delta=code ? int(offsets[o.imm])-int(pos) : 0;
             if (delta<-(1<<25) || delta>=(1<<25)) { error=-104; break; }
             emit(x ? 0x14000000u | (delta & 0x3ffffffu) : 0xd503201fu);
@@ -1331,6 +1333,7 @@ static __global__ void k_arch_d_lower_a64(
         }
     }
     a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
+    unsigned alt_extra_words = 0;
     if (sibling) tail.emit(a);
     else if (simple) leaf.emit(a);
     else if (guarded) ratio.emit(a,nonleaf);
@@ -1341,11 +1344,18 @@ static __global__ void k_arch_d_lower_a64(
             break;
         }
         off[i]=a.pos;
+        if (ops[i].op==IR_A64_JUMP_LABEL && ops[i].aux) {
+            const A64JumpSite& site=a64_jump_site(env,ops[i].aux);
+            if (site.capability & 0x10000u) alt_extra_words += site.alt_len / 4u;
+        } else if (ops[i].op==IR_A64_SYSTEM && ops[i].r1==1 && ops[i].aux) {
+            alt_extra_words += a64_jump_site(env,ops[i].aux).alt_len / 4u;
+        }
         if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
         a.lower(ops[i],fm,off);
     }
     if (!a.error && a.pos >= (1u<<18) && !sibling && !simple && !guarded)
         a.relax(ops,fm.ir_len,off);
+    if (!a.error && !sibling && !simple && !guarded) a.pos += alt_extra_words;
     if (!a.error) {
         unsigned bytes=a.pos*4, nr=a.nr;
         unsigned co=atomicAdd(bumps+2,(bytes+15u)&~15u), ro=atomicAdd(bumps+3,nr);
@@ -1370,25 +1380,50 @@ static __global__ void k_arch_d_lower_a64(
             if (sibling) tail.emit(a);
             else if (simple) leaf.emit(a);
             else if (guarded) ratio.emit(a,nonleaf);
-            else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
-                if (ops[i].op==IR_A64_JUMP_LABEL) {
-                    A64JumpSite& site=a64_jump_site(env,ops[i].aux);
-                    if (site.pc!=UINT32_MAX || site.key>=env.num_syms) { a.error=-102; break; }
-                    site.pc=4*a.pos;
-                    site.target=4*off[ops[i].imm];
-                    *next_jump=ops[i].aux;
-                    next_jump=&site.next;
-                    atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
+            else {
+                for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
+                    if (ops[i].op==IR_A64_JUMP_LABEL) {
+                        A64JumpSite& site=a64_jump_site(env,ops[i].aux);
+                        bool no_sym=(site.capability & (0x10000u | 0x40000u))!=0;
+                        if (site.pc!=UINT32_MAX || (!no_sym && site.key>=env.num_syms)) { a.error=-102; break; }
+                        site.pc=4*a.pos;
+                        site.target=4*off[ops[i].imm];
+                        *next_jump=ops[i].aux;
+                        next_jump=&site.next;
+                        if (!no_sym) atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
+                    }
+                    if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
+                        if (ops[i].r1 == 1) {
+                            A64JumpSite& site=a64_jump_site(env,ops[i].aux);
+                            if (site.pc!=UINT32_MAX) { a.error=-102; break; }
+                            site.pc=4*a.pos;
+                            if (site.capability & 0x40000u) site.target=4*(a.pos+1);
+                            *next_jump=ops[i].aux;
+                            next_jump=&site.next;
+                        } else {
+                            *next_site = ops[i].aux;
+                            A64BugSite& site = a64_bug_site(env, ops[i].aux);
+                            if (site.pc != UINT32_MAX) { a.error = -102; break; }
+                            site.pc = 4*a.pos;
+                            next_site = &site.next;
+                        }
+                    }
+                    if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
+                    a.lower(ops[i],fm,off);
                 }
-                if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
-                    *next_site = ops[i].aux;
-                    A64BugSite& site = a64_bug_site(env, ops[i].aux);
-                    if (site.pc != UINT32_MAX) { a.error = -102; break; }
-                    site.pc = 4*a.pos;
-                    next_site = &site.next;
+                for (unsigned id=job.jump_head; id && !a.error; id=a64_jump_site(env,id).next) {
+                    A64JumpSite& site=a64_jump_site(env,id);
+                    if (!(site.capability & 0x10000u)) continue;
+                    site.alt_pc=4*a.pos;
+                    if (site.capability & 0x20000u) {
+                        int delta=int(site.target/4)-int(a.pos);
+                        if (delta<-(1<<25) || delta>=(1<<25)) { a.error=-104; break; }
+                        a.emit(0x14000000u | (delta & 0x3ffffffu));
+                    } else {
+                        unsigned nw=site.alt_len/4u;
+                        for (unsigned k=0; k<nw; ++k) a.emit(site.alt_words[k]);
+                    }
                 }
-                if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
-                a.lower(ops[i],fm,off);
             }
             job.code_off=co; job.code_len=bytes;
             job.reloc_off=ro; job.reloc_count=nr;

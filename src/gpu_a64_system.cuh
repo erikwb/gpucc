@@ -257,6 +257,8 @@ __device__ inline unsigned a64_barrier(const char* text, unsigned n, bool v85) {
     if (matches("hint #17")) return 0xd503223f;
     if (matches("hint #18")) return 0xd503225f;
     if (matches("csdb") || matches("hint #20")) return 0xd503229f;
+    if (matches("ic ialluis")) return 0xd508711f;
+    if (matches("ic iallu")) return 0xd508751f;
     if (v85) {
         if (matches("sb")) return 0xd50330ff;
         if (matches("bti c")) return 0xd503245f;
@@ -265,6 +267,90 @@ __device__ inline unsigned a64_barrier(const char* text, unsigned n, bool v85) {
     }
     return a64_data_barrier(text,n);
 }
+
+// Linux arm64 __tlbi(op[, arg]) templates from arch/arm64/include/asm/tlbflush.h.
+// Accepts optional `.arch <isa>\n` preamble (ARM64_ASM_PREAMBLE).
+struct A64TlbiInsn {
+    uint32_t word;
+    bool has_arg;
+
+    __device__ __noinline__ static A64TlbiInsn parse(const char* text, unsigned len) {
+        unsigned i = 0;
+        auto hsp = [&]() { while (i < len && (text[i] == ' ' || text[i] == '\t')) ++i; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = i;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            i = j;
+            return true;
+        };
+        if (take(".arch")) {
+            if (i >= len || (text[i] != ' ' && text[i] != '\t')) return {};
+            while (i < len && text[i] != '\n') ++i;
+            if (i >= len) return {};
+            ++i;
+        }
+        while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n')) ++i;
+        if (!take("tlbi") || i >= len || (text[i] != ' ' && text[i] != '\t')) return {};
+        hsp();
+        unsigned ns = i;
+        while (i < len && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= '0' && text[i] <= '9'))) ++i;
+        unsigned nn = i - ns;
+        if (!nn) return {};
+        const char* op = text + ns;
+        bool has_arg = false;
+        if (take(",")) {
+            if (!take("%x0") && !take("%0")) return {};
+            has_arg = true;
+        }
+        while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n')) ++i;
+        if (i != len) return {};
+
+        auto eq = [&](const char* s) { return dev_streq_cstr(op, nn, s); };
+        if (!has_arg) {
+            if (eq("vmalle1"))      return {0xd508871fu, false};
+            if (eq("vmalle1is"))    return {0xd508831fu, false};
+            if (eq("vmalls12e1"))   return {0xd50c87dfu, false};
+            if (eq("vmalls12e1is")) return {0xd50c83dfu, false};
+            if (eq("alle1"))        return {0xd50c879fu, false};
+            if (eq("alle1is"))      return {0xd50c839fu, false};
+            if (eq("alle2"))        return {0xd50c871fu, false};
+            if (eq("alle2is"))      return {0xd50c831fu, false};
+            return {};
+        }
+        if (eq("vae1"))        return {0xd5088728u, true};
+        if (eq("vae1is"))      return {0xd5088328u, true};
+        if (eq("vae2"))        return {0xd50c8728u, true};
+        if (eq("vae2is"))      return {0xd50c8328u, true};
+        if (eq("vale1"))       return {0xd50887a8u, true};
+        if (eq("vale1is"))     return {0xd50883a8u, true};
+        if (eq("vale2"))       return {0xd50c87a8u, true};
+        if (eq("vale2is"))     return {0xd50c83a8u, true};
+        if (eq("vaae1"))       return {0xd5088768u, true};
+        if (eq("vaae1is"))     return {0xd5088368u, true};
+        if (eq("vaale1"))      return {0xd50887e8u, true};
+        if (eq("vaale1is"))    return {0xd50883e8u, true};
+        if (eq("aside1"))      return {0xd5088748u, true};
+        if (eq("aside1is"))    return {0xd5088348u, true};
+        if (eq("ipas2e1"))     return {0xd50c8428u, true};
+        if (eq("ipas2e1is"))   return {0xd50c8028u, true};
+        if (eq("ipas2le1"))    return {0xd50c84a8u, true};
+        if (eq("ipas2le1is"))  return {0xd50c80a8u, true};
+        if (eq("rvae1"))       return {0xd5088628u, true};
+        if (eq("rvae1is"))     return {0xd5088228u, true};
+        if (eq("rvale1"))      return {0xd50886a8u, true};
+        if (eq("rvale1is"))    return {0xd50882a8u, true};
+        if (eq("rvaae1"))      return {0xd5088668u, true};
+        if (eq("rvaae1is"))    return {0xd5088268u, true};
+        if (eq("rvaale1"))     return {0xd50886e8u, true};
+        if (eq("rvaale1is"))   return {0xd50882e8u, true};
+        if (eq("rvae2is"))     return {0xd50c8228u, true};
+        if (eq("rvale2is"))    return {0xd50c82a8u, true};
+        if (eq("ripas2e1is"))  return {0xd50c8048u, true};
+        if (eq("ripas2le1is")) return {0xd50c80c8u, true};
+        return {};
+    }
+};
 
 // Parse a single BL to a bare identifier or assembler-local .L label.
 // The caller has normalized tabs to spaces and stripped one final newline.
