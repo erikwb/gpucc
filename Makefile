@@ -101,6 +101,7 @@ test-aarch64: all native-a64-shims
 	./tests/aarch64/many-args.sh; \
 	./tests/aarch64/alternatives.sh; \
 	./tests/aarch64/linux-kernel-asm.sh; \
+	./tests/aarch64/parallel-parse-canon.sh; \
 	./tests/aarch64/sysreg-asm.sh; \
 	./tests/aarch64/generic-call.sh; \
 	./tests/aarch64/maytrap.sh; \

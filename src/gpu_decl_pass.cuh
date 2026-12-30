@@ -4446,7 +4446,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
             int32_t sid = -1;
             if (ltabs) {
                 int32_t li = ltabs->find_local_var(cur.ts->d_src, cur.tok_val(), cur.tok_str(), cur.tok_len());
-                if (li >= 0 && ltabs->locals[li].kind == 1) sid = ltabs->locals[li].rbp_off;
+                if (li >= 0 && (ltabs->locals[li].kind == 1 || ltabs->locals[li].kind == 5)) sid = ltabs->locals[li].rbp_off;
             }
             if (sid < 0) sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
             if (sid >= 0 && (env.syms[sid].kind == SYM_VAR || env.syms[sid].kind == SYM_FUNC)) {

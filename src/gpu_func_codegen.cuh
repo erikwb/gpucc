@@ -243,6 +243,7 @@ struct ParFuncDesc {
     uint32_t hole_ir_pos;
     uint32_t suffix_skel_pos;
     uint32_t frame_imm_at;
+    uint32_t skel_guard_at;
     uint32_t sw_j_disp;
     int32_t  sw_expr_slot;
     uint32_t sw_expr_tid;
@@ -340,6 +341,9 @@ struct FuncCompilerT {
     DeferredLocalStaticInit* d_def_static;
     uint32_t*                d_def_static_cnt;
     uint32_t                 par_root_scope_depth;
+    uint32_t                 parse_jid;
+    uint32_t                 parse_gen;
+    uint32_t                 parse_chunk_order;
     bool                     par_in_chunk;
     bool                     par_chunk_abort;
     bool                     par_ifchain_top;
@@ -2259,7 +2263,7 @@ struct FuncCompilerT {
                     sid = sc->locals[li].known_sym_id;
                     out_add += sc->locals[li].enum_val;
                     from_known_ptr = true;
-                } else if (sc->locals[li].kind == 1) {
+                } else if (sc->locals[li].kind == 1 || sc->locals[li].kind == 5) {
                     sid = sc->locals[li].rbp_off;
                 } else {
                     return false;
@@ -3233,7 +3237,7 @@ struct FuncCompilerT {
                     // VLA: stack slot holds base pointer to VLA buffer (already a value, not ptr-to-ptr!)
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
                     return {lv.type_id, false, 0, 0};
-                } else if (lv.kind == 1) {
+                } else if (lv.kind == 1 || lv.kind == 5) {
                     emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
                     return {lv.type_id, true, 0, 0};
                 }
@@ -3936,6 +3940,13 @@ struct FuncCompilerT {
                 if (lv.kind == 4) { // VLA
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
                     return {lv.type_id, true, 0, 0};
+                }
+                if (lv.kind == 5) { // local extern function (__compiletime_assert_*)
+                    if (cur.kind() == TK_LPAREN) {
+                        return gen_call(lv.type_id, (int32_t)lv.rbp_off, depth + 1);
+                    }
+                    emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
+                    return {lv.type_id, false, 0, 0};
                 }
                 if (lv.kind == 1) { // static local
                     emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
@@ -7721,6 +7732,32 @@ struct FuncCompilerT {
                 } else if (flags & SF_EXTERN || env->types[decl_tid].kind == TY_FUNC) {
                     // Extern local declaration -> ensure global sym exists
                     int32_t sid = tu_find_sym(*env, cur.ts->d_src, env->sym_hash, nh, cur.ts->d_src + no, nl);
+#ifdef GPUCC_ARCH_D_ONLY
+                    if (env->parse_canon_mode && !env->single_threaded &&
+                        env->types[decl_tid].kind == TY_FUNC &&
+                        nl >= 21u && dev_streq_cstr(cur.ts->d_src + no, 21u, "__compiletime_assert_")) {
+                        if (sid >= 0) {
+                            add_local(nh, no, nl, decl_tid, sid, 5);
+                        } else {
+                            uint32_t seq = static_seq++;
+                            SymRec sr{};
+                            sr.name_hash = nh; sr.name_off = tag_cur_off(no); sr.name_len = nl;
+                            sr.type_id = decl_tid;
+                            sr.kind = SYM_FUNC; sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
+                            sr.body_start = parse_jid;
+                            sr.body_end = ((parse_gen & 3u) << 30) |
+                                          ((parse_chunk_order & 0x3Fu) << 24) |
+                                          (seq & 0x00FFFFFFu);
+                            uint32_t sym_idx = atomicAdd(&env->num_syms, 1u);
+                            if (sym_idx < env->max_syms) {
+                                env->syms[sym_idx] = sr;
+                                add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 5);
+                            } else {
+                                atomicExch(&env->storage_exhausted, 1u);
+                            }
+                        }
+                    } else
+#endif
                     if (sid < 0) {
                         SymRec sr{};
                         sr.name_hash = nh; sr.name_off = tag_cur_off(no); sr.name_len = nl;
@@ -7776,12 +7813,25 @@ struct FuncCompilerT {
                     sr.explicit_align = dalign != 0;
                     sr.explicit_section = dattr.sec_len != 0;
                     sr.read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
+#ifdef GPUCC_ARCH_D_ONLY
+                    if (env->parse_canon_mode && !env->single_threaded) {
+                        sr.body_start = parse_jid;
+                        sr.body_end = ((parse_gen & 3u) << 30) |
+                                      ((parse_chunk_order & 0x3Fu) << 24) |
+                                      (seq & 0x00FFFFFFu);
+                    }
+#endif
 
                     if (has_init) {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);
                         uint16_t ssec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(*env, cur.src, sec_off_t, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : SEC_DATA;
+                        if (ssec == SEC_RODATA) {
+                            // Initialized static bytes live in env->data; let AArch64 lowering place read-only objects in .rodata.
+                            ssec = SEC_DATA;
+                            sr.read_only = 1;
+                        }
                         uint32_t doff = tu_alloc_data(*env, sz, al);
                         for (uint32_t z = 0; z < sz && doff + z < env->data_cap; z++) env->data[doff + z] = 0;
                         // Register symbol & local BEFORE emit_global_init so self-referential initializers
@@ -11996,6 +12046,10 @@ struct FuncCompilerT {
                                            (uint32_t)guard | 0x80000000u;
                 a.stack_guard(guard_at, source, (uint32_t)fail);
             }
+        } else if (protect && par_desc && par_desc->skel_ok) {
+            // Reserve 1 epilogue IR_NOP slot so k_par_stitch can patch IR_A64_GUARD_CHECK
+            // in-place if any parallel chunk triggers stack protection (zero fallback!).
+            a.nop();
         }
 #endif
         a.leave();
@@ -12030,6 +12084,7 @@ struct FuncCompilerT {
                     par_desc->skel_ir_len     = a.pos;
                     par_desc->skel_frame_used = max_frame_used;
                     par_desc->frame_imm_at    = frame_imm_at;
+                    par_desc->skel_guard_at   = guard_at;
                     par_desc->skel_epi_pos    = epi_from_d;
                     par_desc->skel_cont_pos   = cont_from_d;
                     par_desc->skel_brk_pos    = brk_from_d;
@@ -12073,6 +12128,7 @@ struct FuncCompilerT {
         }
         uint32_t ncl = (num_const_locals < 64u) ? num_const_locals : 64u;
         for (uint32_t i = 0; i < ncl; i++) pd.snap_const_local_list[i] = sc->const_local_list[i];
+        parse_chunk_order = pd.num_chunks + 1u;
     }
 
     __device__ __noinline__ void compile_par_chunk(const ParFuncDesc& pd, ParChunkResult& res) {

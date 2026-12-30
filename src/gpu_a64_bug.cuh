@@ -93,8 +93,8 @@ static __device__ __noinline__ unsigned a64_parse_bug(TuEnv& env, const char* te
     unsigned base = tu_alloc_asm_text(env, sizeof(A64BugSite) + 3);
     if (base == UINT32_MAX) return 0;
     unsigned id = ((base + 3) & ~3u) + 1;
-    unsigned file = atomicAdd(&env.rodata_size, size + 1);
-    if (file + size >= env.rodata_cap) return 0;
+    unsigned file = tu_alloc_rodata(env, size + 1, 1);
+    if (env.storage_exhausted || file + size >= env.rodata_cap) return 0;
     for (unsigned k=0; k<size; ++k) env.rodata[file+k] = text[start+k];
     env.rodata[file+size] = 0;
     a64_bug_site(env,id) = {file, line | (flags << 16), UINT32_MAX, 0};

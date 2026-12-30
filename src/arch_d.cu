@@ -2055,13 +2055,6 @@ __global__ void k_classify_inline4(
 __device__ __forceinline__ bool a64_str_mutates_tu(const char* sp, uint32_t sl) {
     if (!sp || sl < 3u) return false;
     for (uint32_t c = 0u; c < sl; c++) {
-        if (c + 11u <= sl &&
-            sp[c] == '_' && sp[c + 1] == '_' && sp[c + 2] == 'b' &&
-            sp[c + 3] == 'u' && sp[c + 4] == 'g' && sp[c + 5] == '_' &&
-            sp[c + 6] == 't' && sp[c + 7] == 'a' && sp[c + 8] == 'b' &&
-            sp[c + 9] == 'l' && sp[c + 10] == 'e') {
-            return true;
-        }
         if (c + 3u <= sl && sp[c] == 'b' && sp[c + 1] == 'l') {
             bool after_ok = (sp[c + 2] == ' ' || sp[c + 2] == '\t' || sp[c + 2] == '"' ||
                              (sp[c + 2] == '\\' && c + 3u < sl && sp[c + 3] == 't'));
@@ -2089,9 +2082,78 @@ __device__ __forceinline__ bool a64_builtin_mem_mutates_tu(
     return tu_find_sym_ro(env, wave_src, env.sym_hash, fh, fn, flen) < 0;
 }
 
+__device__ __forceinline__ bool a64_is_compiletime_assert_ident(const char* nm, uint32_t nl) {
+    return nm && nl >= 21u && dev_streq(nm, 21u, "__compiletime_assert_", 21u);
+}
+
+__device__ __forceinline__ bool a64_is_compiletime_assert_extern(
+    const uint8_t* kinds, const uint32_t* offs, const uint32_t* lens,
+    const char* fsrc, uint32_t p, uint32_t be)
+{
+    return fsrc && p + 2u <= be && __ldg(kinds + p + 1u) == TK_VOID &&
+           __ldg(kinds + p + 2u) == TK_IDENT &&
+           a64_is_compiletime_assert_ident(fsrc + __ldg(offs + p + 2u), __ldg(lens + p + 2u));
+}
+
+// Detect local struct/union/enum declarations that would insert new tags into
+// env.tag_hash, enumerators into env.sym_hash, or mutate env.types[tid] during ParseIR.
+__device__ __forceinline__ bool a64_is_local_tag_mut(
+    const TuEnv& env, const char* wave_src,
+    const uint8_t* kinds, const uint32_t* offs, const uint32_t* lens,
+    const uint64_t* vals, const char* fsrc, uint32_t p, uint32_t be)
+{
+    uint8_t k = __ldg(kinds + p);
+    if (k != TK_STRUCT && k != TK_UNION && k != TK_ENUM) return false;
+    auto skip_tag_attrs = [&](uint32_t& q) -> bool {
+        while (q <= be) {
+            uint8_t ak = __ldg(kinds + q);
+            if (ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD) {
+                q++;
+                continue;
+            }
+            if (ak == TK_ATTRIBUTE || ak == TK_ALIGNAS || ak == TK_ASM) {
+                q++;
+                if (q <= be && __ldg(kinds + q) == TK_LPAREN) {
+                    int d = 1; q++;
+                    while (q <= be && d > 0) {
+                        uint8_t pk = __ldg(kinds + q);
+                        if (pk == TK_LPAREN) d++;
+                        else if (pk == TK_RPAREN) d--;
+                        q++;
+                    }
+                    if (d != 0) return false; // unbalanced -> fail closed
+                }
+                continue;
+            }
+            break;
+        }
+        return true;
+    };
+    uint32_t q = p + 1u;
+    if (!skip_tag_attrs(q)) return true;
+    if (q > be) return false;
+    uint8_t qk = __ldg(kinds + q);
+    if (qk == TK_LBRACE) return (k == TK_ENUM);
+    if (qk == TK_IDENT) {
+        if (!vals || !fsrc) return true;
+        uint32_t dummy_tid = 0u;
+        if (!tu_lookup_tag_tid(env, wave_src, __ldg(vals + q),
+                               fsrc + __ldg(offs + q), __ldg(lens + q), dummy_tid)) {
+            return true;
+        }
+        // Any `struct/union/enum <known_tag> [attrs] { ... }` mutates env.types[tid]
+        // (or env.sym_hash for enums) in place because ParseIR has no local tag scoping.
+        q++;
+        if (!skip_tag_attrs(q)) return true;
+        if (q <= be && __ldg(kinds + q) == TK_LBRACE) return true;
+    }
+    return false;
+}
+
 __device__ __forceinline__ bool a64_ident_call_mutates_tu(
     const TuEnv& env, const char* wave_src, uint64_t h, const char* nm, uint32_t nl)
 {
+    if (a64_is_compiletime_assert_ident(nm, nl)) return false;
     int32_t sid = tu_find_sym_ro(env, wave_src, env.sym_hash, h, nm, nl);
     if (sid >= 0) {
         return env.syms[sid].inline_tu_mut &&
@@ -2117,7 +2179,6 @@ __device__ __forceinline__ bool a64_asm_span_has_rodata(
         else if (sk == TK_RPAREN) pd--;
         else if (sk == TK_COLON && pd == 1) colon_cnt++;
         else if (sk == TK_STR) {
-            if (pd >= 2) return true;
             if (colon_cnt == 0 && fsrc &&
                 a64_str_mutates_tu(fsrc + __ldg(offs + s), __ldg(lens + s))) {
                 return true;
@@ -2127,8 +2188,8 @@ __device__ __forceinline__ bool a64_asm_span_has_rodata(
     return false;
 }
 
-// Mark is_inline_asm 1/4 helpers whose bodies mutate TU-shared ELF state
-// (rodata/data/bss/syms/custom_secs) directly (pass == 0) or transitively (pass > 0).
+// Mark is_inline_asm 1/4 helpers whose bodies mutate TU sym_hash
+// (extern decls, implicit/builtin extern func calls, asm `bl`) directly or transitively.
 __global__ void k_mark_inline_tu_mut(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
@@ -2166,17 +2227,31 @@ __global__ void k_mark_inline_tu_mut(
     if (pass == 0u) {
         for (uint32_t p = bs; p <= be; p++) {
             uint8_t k = __ldg(f_kind + p);
-            if (k == TK_STATIC || k == TK_EXTERN || a64_builtin_mem_mutates_tu(env, ts.d_src, k)) {
+            if (k == TK_ATTRIBUTE && p + 1u <= be && __ldg(f_kind + p + 1u) == TK_LPAREN) {
+                int pd = 1;
+                uint32_t s = p + 2u;
+                while (s <= be && pd > 0) {
+                    uint8_t sk = __ldg(f_kind + s);
+                    if (sk == TK_LPAREN) pd++;
+                    else if (sk == TK_RPAREN) pd--;
+                    else if (a64_is_local_tag_mut(env, ts.d_src, f_kind, f_off, f_len, f_val, f_src, s, be)) {
+                        mark();
+                        return;
+                    }
+                    s++;
+                }
+                if (pd != 0) { mark(); return; }
+                p = s - 1u;
+                continue;
+            }
+            if ((k == TK_EXTERN && !a64_is_compiletime_assert_extern(f_kind, f_off, f_len, f_src, p, be)) ||
+                a64_builtin_mem_mutates_tu(env, ts.d_src, k) ||
+                a64_is_local_tag_mut(env, ts.d_src, f_kind, f_off, f_len, f_val, f_src, p, be)) {
                 mark();
                 return;
             }
             if (k == TK_IDENT && f_val) {
                 uint64_t h = __ldg(f_val + p);
-                if (h == decl_fnv1a_cstr("__func__") || h == decl_fnv1a_cstr("__FUNCTION__") ||
-                    h == decl_fnv1a_cstr("__PRETTY_FUNCTION__")) {
-                    mark();
-                    return;
-                }
                 if (f_src && p + 1u <= be && __ldg(f_kind + p + 1u) == TK_LPAREN &&
                     (p == bs || (__ldg(f_kind + p - 1u) != TK_DOT && __ldg(f_kind + p - 1u) != TK_ARROW))) {
                     if (a64_ident_call_mutates_tu(env, ts.d_src, h, f_src + __ldg(f_off + p), __ldg(f_len + p))) {
@@ -2199,16 +2274,13 @@ __global__ void k_mark_inline_tu_mut(
                         if (sk == TK_LPAREN) pd++;
                         else if (sk == TK_RPAREN) pd--;
                         else if (sk == TK_COLON && pd == 1) colon_cnt++;
-                        else if (sk == TK_STATIC || sk == TK_EXTERN || a64_builtin_mem_mutates_tu(env, ts.d_src, sk)) {
+                        else if ((sk == TK_EXTERN && !a64_is_compiletime_assert_extern(f_kind, f_off, f_len, f_src, s, be)) ||
+                                 a64_builtin_mem_mutates_tu(env, ts.d_src, sk) ||
+                                 a64_is_local_tag_mut(env, ts.d_src, f_kind, f_off, f_len, f_val, f_src, s, be)) {
                             mark();
                             return;
                         } else if (sk == TK_IDENT && f_val) {
                             uint64_t h = __ldg(f_val + s);
-                            if (h == decl_fnv1a_cstr("__func__") || h == decl_fnv1a_cstr("__FUNCTION__") ||
-                                h == decl_fnv1a_cstr("__PRETTY_FUNCTION__")) {
-                                mark();
-                                return;
-                            }
                             if (f_src && s + 1u <= be && __ldg(f_kind + s + 1u) == TK_LPAREN &&
                                 (__ldg(f_kind + s - 1u) != TK_DOT && __ldg(f_kind + s - 1u) != TK_ARROW)) {
                                 if (a64_ident_call_mutates_tu(env, ts.d_src, h, f_src + __ldg(f_off + s), __ldg(f_len + s))) {
@@ -2217,8 +2289,8 @@ __global__ void k_mark_inline_tu_mut(
                                 }
                             }
                         } else if (sk == TK_STR) {
-                            if (pd >= 2 || (colon_cnt == 0 && f_src &&
-                                            a64_str_mutates_tu(f_src + __ldg(f_off + s), __ldg(f_len + s)))) {
+                            if (colon_cnt == 0 && f_src &&
+                                a64_str_mutates_tu(f_src + __ldg(f_off + s), __ldg(f_len + s))) {
                                 mark();
                                 return;
                             }
@@ -2228,9 +2300,6 @@ __global__ void k_mark_inline_tu_mut(
                     if (pd != 0) { mark(); return; }
                     p = s - 1u;
                 }
-            } else if (k == TK_STR) {
-                mark();
-                return;
             }
         }
         return;
@@ -3111,6 +3180,7 @@ __global__ void k_match_func_parens(
         bool has_mut = false;
         bool has_str = false;
         bool has_asm = false;
+        bool has_attr_call = false;
         bool psp_overflow = false;
         const bool check_mut = (mark_tu_mut != 0u && d_job_par_id != nullptr && !(fj.func_flags & 512u));
         int psp = 0, bsp = 0;
@@ -3131,22 +3201,23 @@ __global__ void k_match_func_parens(
             if (check_mut) {
                 if (!has_str && __any_sync(0xFFFFFFFFu, p <= be && k == TK_STR)) has_str = true;
                 if (!has_mut) {
-                    bool mut = (p <= be) && (k == TK_STATIC || k == TK_EXTERN ||
-                                             (d_envs && a64_builtin_mem_mutates_tu(d_envs[fj.tu_id], ts.d_src, k)));
+                    bool mut = (p <= be) &&
+                               ((k == TK_EXTERN && !a64_is_compiletime_assert_extern(kinds, offs, lens, fsrc, p, be)) ||
+                                (d_envs && a64_builtin_mem_mutates_tu(d_envs[fj.tu_id], ts.d_src, k)) ||
+                                (d_envs && a64_is_local_tag_mut(d_envs[fj.tu_id], ts.d_src, kinds, offs, lens, vals, fsrc, p, be)));
+                    bool ident_call_mut = false;
                     if (!mut && p <= be && k == TK_IDENT && vals) {
                         uint64_t h = __ldg(vals + p);
-                        if (h == decl_fnv1a_cstr("__func__") || h == decl_fnv1a_cstr("__FUNCTION__") ||
-                            h == decl_fnv1a_cstr("__PRETTY_FUNCTION__")) {
-                            mut = true;
-                        } else if (d_envs && fsrc && p + 1u <= be && __ldg(kinds + p + 1u) == TK_LPAREN &&
-                                   (p == bs || (__ldg(kinds + p - 1u) != TK_DOT && __ldg(kinds + p - 1u) != TK_ARROW))) {
+                        if (d_envs && fsrc && p + 1u <= be && __ldg(kinds + p + 1u) == TK_LPAREN &&
+                            (p == bs || (__ldg(kinds + p - 1u) != TK_DOT && __ldg(kinds + p - 1u) != TK_ARROW))) {
                             if (a64_ident_call_mutates_tu(d_envs[fj.tu_id], ts.d_src, h,
                                                           fsrc + __ldg(offs + p), __ldg(lens + p))) {
-                                mut = true;
+                                ident_call_mut = true;
                             }
                         }
                     }
                     if (__any_sync(0xFFFFFFFFu, mut)) has_mut = true;
+                    else if (__any_sync(0xFFFFFFFFu, ident_call_mut)) has_attr_call = true;
                 }
             }
             if (lane == 0u) {
@@ -3185,14 +3256,24 @@ __global__ void k_match_func_parens(
                 }
             }
         }
-        if (lane == 0u && check_mut && !has_mut && has_str) {
-            if (!has_asm || psp_overflow) {
+        if (lane == 0u && check_mut && !has_mut && ((has_asm && has_str) || has_attr_call)) {
+            if (psp_overflow) {
                 has_mut = true;
             } else {
                 uint32_t p = bs;
                 while (p <= be) {
                     uint8_t k = __ldg(kinds + p);
-                    if (k == TK_ASM) {
+                    if (k == TK_ATTRIBUTE && p + 1u <= be && __ldg(kinds + p + 1u) == TK_LPAREN) {
+                        uint32_t rp = match[p + 1u];
+                        if (rp == UINT32_MAX || rp <= p + 1u || rp > be ||
+                            __ldg(kinds + rp) != TK_RPAREN || match[rp] != p + 1u) {
+                            has_mut = true;
+                            break;
+                        }
+                        p = rp + 1u;
+                        continue;
+                    }
+                    if (k == TK_ASM && has_str) {
                         uint32_t q = p + 1u;
                         while (q <= be) {
                             uint8_t qk = __ldg(kinds + q);
@@ -3210,12 +3291,22 @@ __global__ void k_match_func_parens(
                                 has_mut = true;
                                 break;
                             }
-                            p = rp + 1u;
+                            if (!has_attr_call) {
+                                p = rp + 1u;
+                                continue;
+                            }
+                            p = q + 1u;
                             continue;
                         }
-                    } else if (k == TK_STR) {
-                        has_mut = true;
-                        break;
+                    }
+                    if (has_attr_call && k == TK_IDENT && vals && d_envs && fsrc &&
+                        p + 1u <= be && __ldg(kinds + p + 1u) == TK_LPAREN &&
+                        (p == bs || (__ldg(kinds + p - 1u) != TK_DOT && __ldg(kinds + p - 1u) != TK_ARROW))) {
+                        if (a64_ident_call_mutates_tu(d_envs[fj.tu_id], ts.d_src, __ldg(vals + p),
+                                                      fsrc + __ldg(offs + p), __ldg(lens + p))) {
+                            has_mut = true;
+                            break;
+                        }
                     }
                     p++;
                 }
@@ -3843,9 +3934,15 @@ __global__ void k_par_stitch(
     __shared__ int32_t  s_max_frame;
     __shared__ uint32_t s_final_ir_off;
     __shared__ int32_t  s_final_default_pos;
+    __shared__ uint32_t s_patch_guard;
+    __shared__ uint32_t s_guard_source;
+    __shared__ uint32_t s_guard_fail_sid;
 
     if (tid == 0) {
         s_ok = 0u;
+        s_patch_guard = 0u;
+        s_guard_source = 0u;
+        s_guard_fail_sid = 0u;
         if (!pd.skel_ok) {
             // Skeleton never hit split point (e.g. constant switch or dead branch):
             // If skeleton compiled cleanly, d_meta[jid] already holds the complete valid IR!
@@ -3861,6 +3958,7 @@ __global__ void k_par_stitch(
             uint32_t disp_ops = 0;
 
             bool prev_dead = false;
+            bool any_chunk_guard = false;
             const TuEnv& st_env = d_envs[d_jobs[jid].tu_id];
             const bool st_protect = (st_env.compile_flags & CF_STACK_STRONG) != 0 &&
                                     d_jobs[jid].sym_id < st_env.max_syms &&
@@ -3868,9 +3966,7 @@ __global__ void k_par_stitch(
             for (uint32_t c = 0; c < pd.num_chunks; c++) {
                 const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
                 if (cr.abort_flag != 0u || cr.err_code != 0) { all_ok = false; break; }
-                if (st_protect && ((cr.ended_dead & 2u) != 0u) && !pd.skel_needs_guard) {
-                    all_ok = false; break;
-                }
+                if ((cr.ended_dead & 2u) != 0u) any_chunk_guard = true;
                 bool has_top_lbl = false;
                 for (uint32_t li = 0; li < cr.num_labels; li++) {
                     if (cr.labels[li].inline_id == 0u) { has_top_lbl = true; break; }
@@ -3889,6 +3985,22 @@ __global__ void k_par_stitch(
                 cur_pos += cr.ir_len;
                 if (cr.frame_used > max_fr) max_fr = cr.frame_used;
                 if (pd.mode == PAR_SEQ) prev_dead = ((cr.ended_dead & 1u) != 0u);
+            }
+
+            if (all_ok && st_protect && any_chunk_guard && !pd.skel_needs_guard) {
+                int32_t fail_sid = tu_find_sym_ro(st_env, d_src, st_env.sym_hash,
+                                                  decl_fnv1a_cstr("__stack_chk_fail"), "__stack_chk_fail", 16u);
+                bool sysreg = (st_env.compile_flags & CF_STACK_SYSREG) != 0;
+                int32_t guard_sid = sysreg ? 0 : tu_find_sym_ro(st_env, d_src, st_env.sym_hash,
+                                                                decl_fnv1a_cstr("__stack_chk_guard"), "__stack_chk_guard", 17u);
+                if (fail_sid < 0 || (!sysreg && guard_sid < 0) || pd.skel_guard_at >= pd.hole_ir_pos) {
+                    all_ok = false;
+                } else {
+                    s_patch_guard = 1u;
+                    s_guard_source = sysreg ? ((uint32_t)(st_env.compile_flags >> 16) & 0x7ff8u)
+                                            : ((uint32_t)guard_sid | 0x80000000u);
+                    s_guard_fail_sid = (uint32_t)fail_sid;
+                }
             }
 
             if (all_ok) {
@@ -3974,6 +4086,17 @@ __global__ void k_par_stitch(
         // Patch prologue stack frame size (16-byte aligned!)
         uint32_t aligned_fr = ((uint32_t)s_max_frame + 15u) & ~15u;
         dst[pd.frame_imm_at].imm = aligned_fr;
+
+        // Patch stack protector save/check in-place when a chunk triggered needs_guard.
+        if (s_patch_guard) {
+            dst[pd.skel_guard_at].op  = IR_A64_GUARD_SAVE;
+            dst[pd.skel_guard_at].imm = s_guard_source & 0x7fffffffu;
+            dst[pd.skel_guard_at].aux = s_guard_source;
+            uint32_t epi_shifted = shift_skel(pd.skel_epi_pos);
+            if (epi_shifted < s_final_len) {
+                dst[epi_shifted] = {IR_A64_GUARD_CHECK, 0, REL_SYM, 0, s_guard_source, (uint64_t)s_guard_fail_sid};
+            }
+        }
 
         // Emit switch dispatch chain (if PAR_SWITCH)
         if (pd.mode == PAR_SWITCH) {
@@ -4464,7 +4587,8 @@ __global__ void k_par_local_static_init(
         uint32_t sz = at.size ? at.size : 8u;
         for (uint32_t z = 0; z < sz && it.doff + z < env.data_cap; z++) env.data[it.doff + z] = 0u;
         TokCursor ec{&cts, it.brace_pos, it.rb_pos + 1u, nullptr};
-        emit_global_init(ec, env, it.doff, it.decl_tid, 0, it.ssec, nullptr);
+        LocalTypedefTable empty_lt{};
+        emit_global_init(ec, env, it.doff, it.decl_tid, 0, it.ssec, &empty_lt);
     }
 }
 
@@ -4571,6 +4695,9 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
+        fc.parse_jid    = jid;
+        fc.parse_gen    = (par_phase == 2u || par_phase == 4u) ? 2u : 1u;
+        fc.parse_chunk_order = 0u;
         fc.prof         = d_trace ? &local_prof : nullptr;
         fc.par_desc     = pdesc;
         if (fc.env->warnings.show_inlining) fc.inline_trace = &fj.inline_trace;
@@ -4579,6 +4706,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.d_def_static_cnt = d_def_static_cnt;
 
         fc.compile_function();
+        if ((par_phase == 2u || par_phase == 4u) && d_job_par_id) d_job_par_id[jid] = 0xFFFFFFF8u;
 
         uint32_t actual_ir = (fc.a.pos <= est_ir) ? fc.a.pos : est_ir;
         if (pdesc) pdesc->skel_ir_off = ir_off;
@@ -4655,6 +4783,9 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
+        fc.parse_jid    = pd.jid;
+        fc.parse_gen    = 1u;
+        fc.parse_chunk_order = cr.chunk_idx + 1u;
         fc.prof         = d_trace ? &local_prof : nullptr;
         fc.d_def_static     = d_def_static;
         fc.d_def_static_cnt = d_def_static_cnt;
@@ -4849,6 +4980,464 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         run_full_func(jid, nullptr);
         if (is_heavy) atomicSub(&d_sm_heavy[smid], 1u);
     }
+}
+
+// Deterministic post-ParseIR canonicalization for AArch64 parallel Phase 1 + par_split.
+// Snapshots per-TU pools after Phase 3 (sym_hash mutators), then compacts Phase 1/2
+// rodata, local static symbols/data/bss/custom_secs/cdata_items/data_relocs/synth_names,
+// and IR/bug/jump-label references in exact deterministic source order.
+struct A64ParseSnap {
+    uint32_t rodata_size;
+    uint32_t data_size;
+    uint32_t bss_size;
+    uint32_t num_syms;
+    uint32_t num_custom_secs;
+    uint32_t num_cdata_items;
+    uint32_t num_data_relocs;
+    uint32_t synth_used;
+};
+
+__global__ void k_a64_snap_before_parse(
+    TuEnv* __restrict__ d_envs,
+    A64ParseSnap* __restrict__ d_snaps,
+    uint32_t num_tus)
+{
+    uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tu >= num_tus) return;
+    TuEnv& env = d_envs[tu];
+    d_snaps[tu] = {
+        env.rodata_size,
+        env.data_size,
+        env.bss_size,
+        env.num_syms,
+        env.num_custom_secs,
+        env.num_cdata_items,
+        env.num_data_relocs,
+        env.synth_used
+    };
+    env.parse_canon_mode = 1u;
+}
+
+__device__ __forceinline__ uint32_t a64_al8(uint32_t x) { return (x + 7u) & ~7u; }
+
+struct A64DataWorkItem {
+    uint32_t old_off;
+    uint32_t sz;
+    uint32_t new_off;
+    uint16_t new_sec;
+    uint16_t pad;
+};
+
+__global__ void k_a64_canon_measure(
+    TuEnv* __restrict__ d_envs,
+    const A64ParseSnap* __restrict__ d_snaps,
+    uint32_t* __restrict__ d_need_bytes,
+    uint32_t num_tus)
+{
+    uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tu >= num_tus) return;
+    TuEnv& env = d_envs[tu];
+    env.parse_canon_mode = 0u;
+    const A64ParseSnap s = d_snaps[tu];
+    if (env.num_syms > env.max_syms || env.num_custom_secs > env.max_custom_secs ||
+        env.num_cdata_items > env.max_cdata_items || env.num_data_relocs > env.max_data_relocs ||
+        env.synth_used > env.synth_cap) {
+        env.storage_exhausted = 1u;
+    }
+    if (env.storage_exhausted) {
+        d_need_bytes[tu] = 0u;
+        return;
+    }
+    uint32_t ro_d = (env.rodata_size > s.rodata_size) ? (env.rodata_size - s.rodata_size) : 0u;
+    uint32_t da_d = (env.data_size > s.data_size) ? (env.data_size - s.data_size) : 0u;
+    uint32_t sy_d = (env.num_syms > s.num_syms) ? (env.num_syms - s.num_syms) : 0u;
+    uint32_t cs_d = (env.num_custom_secs > s.num_custom_secs) ? (env.num_custom_secs - s.num_custom_secs) : 0u;
+    uint32_t cd_d = (env.num_cdata_items > s.num_cdata_items) ? (env.num_cdata_items - s.num_cdata_items) : 0u;
+    uint32_t dr_d = (env.num_data_relocs > s.num_data_relocs) ? (env.num_data_relocs - s.num_data_relocs) : 0u;
+    uint32_t sn_d = (env.synth_used > s.synth_used) ? (env.synth_used - s.synth_used) : 0u;
+    if (ro_d == 0u && da_d == 0u && sy_d == 0u && cs_d == 0u && cd_d == 0u && dr_d == 0u &&
+        env.bss_size == s.bss_size && sn_d == 0u) {
+        d_need_bytes[tu] = 0u;
+        return;
+    }
+    uint32_t wl_cap = dr_d + 1u;
+    uint32_t need = a64_al8(ro_d) + a64_al8(da_d) + a64_al8(sn_d) +
+                    a64_al8(sy_d * (uint32_t)sizeof(SymRec)) +
+                    a64_al8(sy_d * (uint32_t)sizeof(uint32_t)) +
+                    a64_al8(sy_d * (uint32_t)sizeof(uint32_t)) +
+                    a64_al8(cs_d * (uint32_t)sizeof(CustomSecRec)) +
+                    a64_al8(cd_d * (uint32_t)sizeof(CustomDataItem)) +
+                    a64_al8(dr_d * (uint32_t)sizeof(RelocRec)) +
+                    a64_al8(dr_d * (uint32_t)sizeof(uint32_t)) +
+                    a64_al8(wl_cap * (uint32_t)sizeof(A64DataWorkItem));
+    if (need == 0u) need = 8u;
+    d_need_bytes[tu] = need;
+}
+
+__global__ void k_a64_canonicalize_tu_after_parse(
+    const char* __restrict__ d_src,
+    const TuDesc* __restrict__ d_tus,
+    TuEnv* __restrict__ d_envs,
+    const FuncJob* __restrict__ d_jobs,
+    IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    const uint32_t* __restrict__ d_job_par_id,
+    const A64ParseSnap* __restrict__ d_snaps,
+    const uint32_t* __restrict__ d_need_bytes,
+    const uint64_t* __restrict__ d_canon_offs,
+    uint8_t* __restrict__ d_canon_buf,
+    uint32_t num_tus)
+{
+    uint32_t tu = blockIdx.x;
+    if (tu >= num_tus || d_need_bytes[tu] == 0u) return;
+    TuEnv& env = d_envs[tu];
+    if (env.storage_exhausted) return;
+    const A64ParseSnap snap = d_snaps[tu];
+
+    uint32_t ro_d = (env.rodata_size > snap.rodata_size) ? (env.rodata_size - snap.rodata_size) : 0u;
+    uint32_t da_d = (env.data_size > snap.data_size) ? (env.data_size - snap.data_size) : 0u;
+    uint32_t sy_d = (env.num_syms > snap.num_syms) ? (env.num_syms - snap.num_syms) : 0u;
+    uint32_t cs_d = (env.num_custom_secs > snap.num_custom_secs) ? (env.num_custom_secs - snap.num_custom_secs) : 0u;
+    uint32_t cd_d = (env.num_cdata_items > snap.num_cdata_items) ? (env.num_cdata_items - snap.num_cdata_items) : 0u;
+    uint32_t dr_d = (env.num_data_relocs > snap.num_data_relocs) ? (env.num_data_relocs - snap.num_data_relocs) : 0u;
+    uint32_t sn_d = (env.synth_used > snap.synth_used) ? (env.synth_used - snap.synth_used) : 0u;
+    uint32_t wl_cap = dr_d + 1u;
+
+    uint8_t* cur_p = d_canon_buf + d_canon_offs[tu];
+    uint8_t*         tmp_ro        = cur_p; cur_p += a64_al8(ro_d);
+    uint8_t*         tmp_da        = cur_p; cur_p += a64_al8(da_d);
+    char*            tmp_sn        = reinterpret_cast<char*>(cur_p); cur_p += a64_al8(sn_d);
+    SymRec*          tmp_sy        = reinterpret_cast<SymRec*>(cur_p); cur_p += a64_al8(sy_d * (uint32_t)sizeof(SymRec));
+    uint32_t*        tmp_sym_remap = reinterpret_cast<uint32_t*>(cur_p); cur_p += a64_al8(sy_d * (uint32_t)sizeof(uint32_t));
+    uint32_t*        tmp_sym_order = reinterpret_cast<uint32_t*>(cur_p); cur_p += a64_al8(sy_d * (uint32_t)sizeof(uint32_t));
+    CustomSecRec*    tmp_cs        = reinterpret_cast<CustomSecRec*>(cur_p); cur_p += a64_al8(cs_d * (uint32_t)sizeof(CustomSecRec));
+    CustomDataItem*  tmp_cd        = reinterpret_cast<CustomDataItem*>(cur_p); cur_p += a64_al8(cd_d * (uint32_t)sizeof(CustomDataItem));
+    RelocRec*        tmp_dr        = reinterpret_cast<RelocRec*>(cur_p); cur_p += a64_al8(dr_d * (uint32_t)sizeof(RelocRec));
+    uint32_t*        tmp_dr_idx    = reinterpret_cast<uint32_t*>(cur_p); cur_p += a64_al8(dr_d * (uint32_t)sizeof(uint32_t));
+    A64DataWorkItem* wl            = reinterpret_cast<A64DataWorkItem*>(cur_p);
+
+    // Copy Phase 1/2 tails out and scrub the reclaimed rodata/data ranges so alignment
+    // padding can never retain non-deterministic Phase 1 bytes.
+    if (ro_d) {
+        memcpy(tmp_ro, env.rodata + snap.rodata_size, ro_d);
+        memset(env.rodata + snap.rodata_size, 0, ro_d);
+    }
+    if (da_d) {
+        memcpy(tmp_da, env.data + snap.data_size, da_d);
+        memset(env.data + snap.data_size, 0, da_d);
+    }
+    if (sn_d) memcpy(tmp_sn, env.synth_names + snap.synth_used, sn_d);
+    if (sy_d) memcpy(tmp_sy, env.syms + snap.num_syms, sy_d * sizeof(SymRec));
+    if (cs_d) memcpy(tmp_cs, env.custom_secs + snap.num_custom_secs, cs_d * sizeof(CustomSecRec));
+    if (cd_d) memcpy(tmp_cd, env.cdata_items + snap.num_cdata_items, cd_d * sizeof(CustomDataItem));
+    if (dr_d) memcpy(tmp_dr, env.data_relocs + snap.num_data_relocs, dr_d * sizeof(RelocRec));
+
+    env.rodata_size      = snap.rodata_size;
+    env.data_size        = snap.data_size;
+    env.bss_size         = snap.bss_size;
+    env.num_syms         = snap.num_syms;
+    env.num_custom_secs  = snap.num_custom_secs;
+    env.num_cdata_items  = snap.num_cdata_items;
+    env.num_data_relocs  = snap.num_data_relocs;
+    env.synth_used       = snap.synth_used;
+    env.single_threaded  = 1u;
+    env.parse_canon_mode = 0u;
+
+    auto compact_rodata = [&](uint32_t old_off) -> uint32_t {
+        if (ro_d < 8u || old_off < snap.rodata_size + 8u || old_off > snap.rodata_size + ro_d)
+            return old_off;
+        uint32_t rel = old_off - snap.rodata_size;
+        uint32_t hdr[2];
+        memcpy(hdr, tmp_ro + rel - 8u, 8u);
+        if (hdr[0] == 0x80000000u) return hdr[1];
+        uint32_t sz = hdr[0], al = hdr[1];
+        if (sz > ro_d - rel) { env.storage_exhausted = 1u; return 0u; }
+        uint32_t prev_sz = env.rodata_size;
+        uint32_t new_off = tu_alloc_rodata(env, sz, al);
+        if (env.storage_exhausted) return 0u;
+        for (uint32_t z = prev_sz; z < new_off && z < env.rodata_cap; z++) env.rodata[z] = 0u;
+        if (sz && new_off + sz <= env.rodata_cap) memcpy(env.rodata + new_off, tmp_ro + rel, sz);
+        for (uint32_t z = new_off + sz; z < env.rodata_size && z < env.rodata_cap; z++) env.rodata[z] = 0u;
+        uint32_t done_hdr[2] = {0x80000000u, new_off};
+        memcpy(tmp_ro + rel - 8u, done_hdr, 8u);
+        return new_off;
+    };
+
+    uint32_t wl_head = 0u, wl_tail = 0u;
+
+    auto compact_data_block = [&](uint32_t old_off, uint16_t new_sec) -> uint32_t {
+        if (da_d < 8u || old_off < snap.data_size + 8u || old_off > snap.data_size + da_d)
+            return old_off;
+        uint32_t rel = old_off - snap.data_size;
+        uint32_t hdr[2];
+        memcpy(hdr, tmp_da + rel - 8u, 8u);
+        if (hdr[0] == 0x80000000u) return hdr[1];
+        uint32_t sz = hdr[0], al = hdr[1];
+        if (sz > da_d - rel) { env.storage_exhausted = 1u; return 0u; }
+        uint32_t prev_sz = env.data_size;
+        uint32_t new_off = tu_alloc_data(env, sz, al);
+        if (env.storage_exhausted) return 0u;
+        for (uint32_t z = prev_sz; z < new_off && z < env.data_cap; z++) env.data[z] = 0u;
+        if (sz && new_off + sz <= env.data_cap) memcpy(env.data + new_off, tmp_da + rel, sz);
+        for (uint32_t z = new_off + sz; z < env.data_size && z < env.data_cap; z++) env.data[z] = 0u;
+        uint32_t done_hdr[2] = {0x80000000u, new_off};
+        memcpy(tmp_da + rel - 8u, done_hdr, 8u);
+        if (dr_d > 0u) {
+            if (wl_tail < wl_cap) wl[wl_tail++] = {old_off, sz, new_off, new_sec, 0u};
+            else env.storage_exhausted = 1u;
+        }
+        return new_off;
+    };
+
+    auto remap_sym_id = [&](uint32_t sid) -> uint32_t {
+        if (sid < snap.num_syms) return sid;
+        uint32_t rel = sid - snap.num_syms;
+        if (rel < sy_d && tmp_sym_remap[rel] != UINT32_MAX) return tmp_sym_remap[rel];
+        return sid;
+    };
+
+    auto drain_reloc_worklist = [&]() {
+        while (wl_head < wl_tail && !env.storage_exhausted) {
+            A64DataWorkItem w = wl[wl_head++];
+            uint32_t m = 0u;
+            for (uint32_t r = 0u; r < dr_d; r++) {
+                uint32_t roff = tmp_dr[r].offset;
+                if (roff >= w.old_off && roff < w.old_off + w.sz) {
+                    tmp_dr_idx[m++] = r;
+                }
+            }
+            for (uint32_t a = 1u; a < m; a++) {
+                uint32_t key = tmp_dr_idx[a];
+                uint32_t koff = tmp_dr[key].offset;
+                uint32_t b = a;
+                while (b > 0u && tmp_dr[tmp_dr_idx[b - 1u]].offset > koff) {
+                    tmp_dr_idx[b] = tmp_dr_idx[b - 1u];
+                    b--;
+                }
+                tmp_dr_idx[b] = key;
+            }
+            for (uint32_t q = 0u; q < m && !env.storage_exhausted; q++) {
+                RelocRec rr = tmp_dr[tmp_dr_idx[q]];
+                rr.offset = w.new_off + (rr.offset - w.old_off);
+                rr.src_sec = w.new_sec;
+                if (rr.target_kind == REL_RODATA) {
+                    rr.target_id = compact_rodata(rr.target_id);
+                } else if (rr.target_kind == REL_SYM) {
+                    rr.target_id = remap_sym_id(rr.target_id);
+                } else if (rr.target_kind == REL_DATA && da_d >= 8u &&
+                           rr.target_id >= snap.data_size + 8u && rr.target_id <= snap.data_size + da_d) {
+                    rr.target_id = compact_data_block(rr.target_id, SEC_DATA);
+                }
+                if (env.num_data_relocs < env.max_data_relocs) {
+                    env.data_relocs[env.num_data_relocs++] = rr;
+                } else {
+                    env.storage_exhausted = 1u;
+                }
+            }
+        }
+        wl_head = 0u;
+        wl_tail = 0u;
+    };
+
+    auto merge_custom_sec = [&](uint16_t old_sec) -> uint16_t {
+        if (old_sec < SEC_FIRST_CUSTOM) return old_sec;
+        uint32_t idx = old_sec - SEC_FIRST_CUSTOM;
+        if (idx < snap.num_custom_secs) return old_sec;
+        uint32_t rel = idx - snap.num_custom_secs;
+        if (rel >= cs_d) return SEC_DATA;
+        const CustomSecRec& cs = tmp_cs[rel];
+        uint32_t nm_off = cs.name_off;
+        // Re-materialize concatenated custom section names (section("a" "b")) that were
+        // allocated in synth_names during Phase 1 before env.synth_used was rewound.
+        if ((nm_off & 0xC0000000u) == 0x80000000u) {
+            uint32_t raw_off = nm_off & 0x3FFFFFFFu;
+            if (raw_off >= snap.synth_used) {
+                uint32_t srel = raw_off - snap.synth_used;
+                if (srel > sn_d || cs.name_len > sn_d - srel) {
+                    env.storage_exhausted = 1u;
+                    return 0u;
+                }
+                uint32_t new_off = tu_alloc_synth(env, cs.name_len + 1u);
+                if (new_off == UINT32_MAX) {
+                    env.storage_exhausted = 1u;
+                    return 0u;
+                }
+                memcpy(env.synth_names + new_off, tmp_sn + srel, cs.name_len);
+                env.synth_names[new_off + cs.name_len] = '\0';
+                nm_off = new_off | 0x80000000u;
+            }
+        }
+        return tu_get_or_add_custom_sec(
+            env, d_src, nm_off, cs.name_len,
+            cs.is_exec != 0, cs.is_write == 0, cs.is_nobits != 0,
+            cs.align, cs.asm_data != 0, cs.merge_strings != 0);
+    };
+
+    // 1. Filter & sort Phase 1/2 symbols by (parse_jid, chunk_order, static_seq).
+    const uint32_t fs = d_tus[tu].func_start;
+    const uint32_t fc = d_tus[tu].func_count;
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < sy_d; i++) {
+        tmp_sym_remap[i] = UINT32_MAX;
+        const SymRec& sr = tmp_sy[i];
+        uint32_t jid = sr.body_start;
+        if (jid < fs || jid >= fs + fc) continue;
+        uint32_t gen = (sr.body_end >> 30) & 3u;
+        uint32_t win_gen = (d_job_par_id && d_job_par_id[jid] == 0xFFFFFFF8u) ? 2u : 1u;
+        if (gen != win_gen) continue;
+        tmp_sym_order[kept++] = i;
+    }
+    for (uint32_t a = 1u; a < kept; a++) {
+        uint32_t key = tmp_sym_order[a];
+        uint32_t k_jid = tmp_sy[key].body_start;
+        uint32_t k_ord = tmp_sy[key].body_end;
+        uint32_t b = a;
+        while (b > 0u) {
+            uint32_t pi = tmp_sym_order[b - 1u];
+            if (tmp_sy[pi].body_start < k_jid ||
+                (tmp_sy[pi].body_start == k_jid && tmp_sy[pi].body_end <= k_ord)) break;
+            tmp_sym_order[b] = pi;
+            b--;
+        }
+        tmp_sym_order[b] = key;
+    }
+    // Assign canonical symbol IDs in sorted order, deduplicating local-extern
+    // __compiletime_assert_* declarations into env.sym_hash so repeated sites
+    // across functions/inlines never emit duplicate STB_GLOBAL SHN_UNDEF symbols.
+    for (uint32_t k = 0u; k < kept && !env.storage_exhausted; k++) {
+        uint32_t i = tmp_sym_order[k];
+        const SymRec& sr = tmp_sy[i];
+        if (sr.kind == SYM_FUNC && sr.linkage == LINK_EXTERN) {
+            const char* nm = tu_str_ptr(env, d_src, sr.name_off);
+            int32_t ex = tu_find_sym(env, d_src, env.sym_hash, sr.name_hash, nm, sr.name_len);
+            if (ex >= 0) {
+                tmp_sym_remap[i] = (uint32_t)ex;
+            } else {
+                SymRec es = sr;
+                es.body_start = 0u;
+                es.body_end   = 0u;
+                int32_t nid = tu_add_sym(env, env.sym_hash, es);
+                if (nid < 0) { env.storage_exhausted = 1u; break; }
+                tmp_sym_remap[i] = (uint32_t)nid;
+            }
+            tmp_sym_order[k] = UINT32_MAX;
+        } else {
+            if (env.num_syms >= env.max_syms) { env.storage_exhausted = 1u; break; }
+            tmp_sym_remap[i] = env.num_syms++;
+        }
+    }
+
+    // 2. Compact all kept local static symbols, their sections, backing data/bss/rodata, and relocs.
+    uint32_t prev_jid = UINT32_MAX;
+    uint32_t canon_seq = 0u;
+    for (uint32_t k = 0u; k < kept && !env.storage_exhausted && !env.invalid_top_asm; k++) {
+        uint32_t i = tmp_sym_order[k];
+        if (i == UINT32_MAX) continue;
+        uint32_t old_sid = snap.num_syms + i;
+        uint32_t new_sid = tmp_sym_remap[i];
+        SymRec sr = tmp_sy[i];
+        uint32_t jid = sr.body_start;
+        if (jid != prev_jid) { prev_jid = jid; canon_seq = 0u; }
+        uint32_t func_sym = d_jobs[jid].sym_id;
+
+        // Regenerate canonical `.Ls<func_sym>_<canon_seq>` name in env.synth_names.
+        char nbuf[64];
+        int npos = 0;
+        nbuf[npos++] = '.'; nbuf[npos++] = 'L'; nbuf[npos++] = 's';
+        uint32_t v1 = func_sym, v2 = canon_seq++;
+        char dig[16]; int dk = 0;
+        do { dig[dk++] = '0' + (v1 % 10u); v1 /= 10u; } while (v1);
+        while (dk--) nbuf[npos++] = dig[dk];
+        nbuf[npos++] = '_'; dk = 0;
+        do { dig[dk++] = '0' + (v2 % 10u); v2 /= 10u; } while (v2);
+        while (dk--) nbuf[npos++] = dig[dk];
+        uint32_t soff = tu_alloc_synth(env, (uint32_t)npos + 1u);
+        if (soff == UINT32_MAX) { env.storage_exhausted = 1u; env.num_syms = new_sid; break; }
+        for (int c = 0; c < npos; c++) env.synth_names[soff + c] = nbuf[c];
+        env.synth_names[soff + npos] = '\0';
+        sr.name_hash  = fnv1a_hash(nbuf, (uint32_t)npos);
+        sr.name_off   = soff | 0x80000000u;
+        sr.name_len   = (uint32_t)npos;
+        sr.body_start = 0u;
+        sr.body_end   = 0u;
+
+        uint16_t old_sec = sr.section;
+        uint16_t new_sec = merge_custom_sec(old_sec);
+        if (new_sec == 0u) {
+            env.num_syms = new_sid; // clamp unwritten tail on section conflict / exhaustion
+            break;
+        }
+        sr.section = new_sec;
+
+        if (old_sec >= SEC_FIRST_CUSTOM) {
+            int32_t found_cd = -1;
+            for (uint32_t c = 0u; c < cd_d; c++) {
+                if (tmp_cd[c].sym_id == old_sid) { found_cd = (int32_t)c; break; }
+            }
+            if (found_cd >= 0) {
+                CustomDataItem cd = tmp_cd[found_cd];
+                if (cd.data_off != UINT32_MAX) {
+                    uint32_t new_doff = compact_data_block(cd.data_off, new_sec);
+                    sr.val = (int64_t)new_doff;
+                    cd.sym_id   = new_sid;
+                    cd.data_off = new_doff;
+                    cd.sec_idx  = (uint16_t)(new_sec - SEC_FIRST_CUSTOM);
+                } else {
+                    sr.val = 0LL;
+                    cd.sym_id  = new_sid;
+                    cd.sec_idx = (uint16_t)(new_sec - SEC_FIRST_CUSTOM);
+                }
+                if (env.num_cdata_items < env.max_cdata_items) env.cdata_items[env.num_cdata_items++] = cd;
+                else env.storage_exhausted = 1u;
+            }
+        } else if (new_sec == SEC_DATA) {
+            sr.val = (int64_t)compact_data_block((uint32_t)sr.val, SEC_DATA);
+        } else if (new_sec == SEC_RODATA) {
+            sr.val = (int64_t)compact_rodata((uint32_t)sr.val);
+        } else if (new_sec == SEC_BSS) {
+            const TypeRec& vt = env.types[sr.type_id];
+            uint32_t sz = vt.size ? vt.size : 8u;
+            uint32_t al = sr.object_align ? sr.object_align : (vt.align ? vt.align : 1u);
+            sr.val = (int64_t)tu_alloc_bss(env, sz, al);
+        }
+        env.syms[new_sid] = sr;
+        drain_reloc_worklist();
+    }
+
+    // 3. Walk all non-ICF-dup functions in TU source order and compact IR rodata / sym / bug / jump refs.
+    for (uint32_t i = 0u; i < fc && !env.storage_exhausted && !env.invalid_top_asm; i++) {
+        uint32_t jid = fs + i;
+        const FuncJob& fj = d_jobs[jid];
+        if (fj.func_flags & 512u) continue;
+        const IrFuncMeta fm = d_meta[jid];
+        IrOp* ops = d_ir_arena + fm.ir_off;
+        for (uint32_t k = 0u; k < fm.ir_len && !env.storage_exhausted; k++) {
+            IrOp& o = ops[k];
+            if (o.op == IR_LEA_RIP_RELOC) {
+                if (o.r2 == REL_RODATA) {
+                    o.imm = (int64_t)compact_rodata((uint32_t)o.imm);
+                } else if (o.r2 == REL_SYM) {
+                    o.imm = (int64_t)remap_sym_id((uint32_t)o.imm);
+                } else if (o.r2 == REL_DATA && da_d >= 8u &&
+                           (uint32_t)o.imm >= snap.data_size + 8u && (uint32_t)o.imm <= snap.data_size + da_d) {
+                    o.imm = (int64_t)compact_data_block((uint32_t)o.imm, SEC_DATA);
+                    drain_reloc_worklist();
+                }
+            } else if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+                       o.op == IR_A64_GUARD_CHECK || (o.op == IR_A64_GUARD_SAVE && (o.aux & 0x80000000u))) {
+                o.imm = (int64_t)remap_sym_id((uint32_t)o.imm);
+            } else if (o.op == IR_A64_JUMP_LABEL && o.aux != 0u) {
+                A64JumpSite& site = a64_jump_site(env, o.aux);
+                if (!(site.capability & (0x10000u | 0x40000u))) {
+                    site.key = remap_sym_id(site.key);
+                }
+            } else if (o.op == IR_A64_SYSTEM && o.r1 == 0 && o.aux != 0u) {
+                A64BugSite& site = a64_bug_site(env, o.aux);
+                site.file = compact_rodata(site.file);
+            }
+        }
+    }
+    env.single_threaded = 0u;
 }
 
 // Kernel D1b: 32-Lane Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
@@ -5375,6 +5964,7 @@ struct ArchDPool {
     DevBuf par_funcs, par_chunks, job_par_id, par_ctrl, par_fallback, par_sched;
     DevBuf icf_ht, icf_keys, icf_canon, icf_has_dup, icf_ok, icf_fb, icf_stats;
     DevBuf lean_buf, lean_stats;
+    DevBuf a64_snap, a64_canon_need, a64_canon_offs, a64_canon_buf;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
 
     void init_events() {
@@ -5420,6 +6010,7 @@ struct ArchDPool {
         icf_ht.release(); icf_keys.release(); icf_canon.release();
         icf_has_dup.release(); icf_ok.release(); icf_fb.release(); icf_stats.release();
         lean_buf.release(); lean_stats.release();
+        a64_snap.release(); a64_canon_need.release(); a64_canon_offs.release(); a64_canon_buf.release();
         if (ev0) { cudaEventDestroy(ev0); ev0 = nullptr; }
         if (ev1) { cudaEventDestroy(ev1); ev1 = nullptr; }
     }
@@ -6899,9 +7490,11 @@ static void run_arch_d_pipeline(
         };
 
         // 4. FUSED Phase 1: Solo-SM Top-16 + Skeletons + Dynamic Parallel Chunks + Bulk!
-        // On AArch64, first parse TU-mutating functions (strings/local statics/inline asm)
-        // in deterministic TU order across all TUs in parallel, then parse pure functions
-        // across all warps in Phase 1 for byte-identical reproducible output at full speed.
+        // On AArch64, first parse sym_hash-mutating functions (extern decls, undeclared
+        // calls, asm `bl`) in deterministic TU order, then snapshot TuEnv and parse ALL
+        // remaining functions (including strings, __func__, BUG, and local statics) across
+        // all warps + par_split in Phase 1, followed by deterministic per-TU canonicalization.
+        A64ParseSnap* d_a64_snap = nullptr;
         if (mark_tu_mut && num_tus > 0u) {
             if (compile_flags & CF_STACK_STRONG) {
                 k_a64_preregister_stack_guard<<<(num_tus + 63u) / 64u, 64>>>(ts.d_src, d_tus, d_envs, num_tus);
@@ -6910,6 +7503,8 @@ static void run_arch_d_pipeline(
             if (mut_blocks > main_blocks) mut_blocks = main_blocks;
             if (mut_blocks < 1u) mut_blocks = 1u;
             launch_parse(mut_blocks, 64u, 3u, nullptr, 0u);
+            d_a64_snap = P.a64_snap.ensure<A64ParseSnap>(num_tus);
+            k_a64_snap_before_parse<<<(num_tus + 63u) / 64u, 64>>>(d_envs, d_a64_snap, num_tus);
         }
         // When GPUCC_DUAL_LEAN=1, launch Upgraded Lean bottom-up on a concurrent non-blocking CUDA stream!
         static cudaStream_t s_lean_stream = nullptr;
@@ -6955,6 +7550,39 @@ static void run_arch_d_pipeline(
             }
         }
 
+        // 5a. Drain deferred local static array inits from Phase 1/2, then canonicalize
+        // AArch64 Phase 1/2 rodata/data/local-statics BEFORE ICF verify & Phase 4 fallback.
+        auto drain_def_static = [&]() {
+            uint32_t h_def_static = 0u;
+            CUDA_CHECK(cudaMemcpy(&h_def_static, d_par_ctrl + 9, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            uint32_t n_def_s = (h_def_static < DEF_STATIC_CAP) ? h_def_static : DEF_STATIC_CAP;
+            if (n_def_s > 0u) {
+                k_par_local_static_init<<<n_def_s, 256>>>(ts, pch_ts, d_envs, d_def_static, n_def_s);
+                CUDA_CHECK(cudaMemsetAsync(d_par_ctrl + 9, 0, sizeof(uint32_t)));
+            }
+        };
+        if (d_a64_snap) {
+            drain_def_static();
+            uint32_t* d_need = P.a64_canon_need.ensure<uint32_t>(num_tus);
+            k_a64_canon_measure<<<(num_tus + 63u) / 64u, 64>>>(d_envs, d_a64_snap, d_need, num_tus);
+            std::vector<uint32_t> h_need(num_tus, 0u);
+            CUDA_CHECK(cudaMemcpy(h_need.data(), d_need, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
+            std::vector<uint64_t> h_offs(num_tus, 0ULL);
+            uint64_t tot_canon = 0ULL;
+            for (uint32_t t = 0u; t < num_tus; t++) {
+                h_offs[t] = tot_canon;
+                tot_canon += (uint64_t)h_need[t];
+            }
+            if (tot_canon > 0ULL) {
+                uint64_t* d_offs = P.a64_canon_offs.ensure<uint64_t>(num_tus);
+                uint8_t*  d_cbuf = P.a64_canon_buf.ensure<uint8_t>(tot_canon);
+                CUDA_CHECK(cudaMemcpy(d_offs, h_offs.data(), sizeof(uint64_t) * num_tus, cudaMemcpyHostToDevice));
+                k_a64_canonicalize_tu_after_parse<<<num_tus, 1>>>(
+                    ts.d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, d_job_par_id,
+                    d_a64_snap, d_need, d_offs, d_cbuf, num_tus);
+            }
+        }
+
         // 5b. Cross-TU GPU ICF Verification & Rare Fallback (ONLY for canonicals with rodata/asm/mismatched linkage!)
         if (enable_icf) {
             k_icf_verify_canons<<<warp_blocks, 128>>>(
@@ -6978,15 +7606,8 @@ static void run_arch_d_pipeline(
                 }
             }
         }
-        // 5c. 256-Thread-Per-Array Parallel Deferred Local Static Array Initializer (xbmdec/xpmdec/etc.)!
-        {
-            uint32_t h_def_static = 0u;
-            CUDA_CHECK(cudaMemcpy(&h_def_static, d_par_ctrl + 9, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            uint32_t n_def_s = (h_def_static < DEF_STATIC_CAP) ? h_def_static : DEF_STATIC_CAP;
-            if (n_def_s > 0u) {
-                k_par_local_static_init<<<n_def_s, 256>>>(ts, pch_ts, d_envs, d_def_static, n_def_s);
-            }
-        }
+        // 5c. Drain any remaining deferred local static array initializers (or Phase 4 ICF fallbacks).
+        drain_def_static();
         if (tr) CUDA_CHECK(cudaEventRecord(pe_st));
 
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!

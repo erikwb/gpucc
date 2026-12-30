@@ -273,6 +273,7 @@ struct TuEnv {
     // 1 during single-threaded per-TU Decl pass (zero atomics/threadfence/volatile!), 0 during parallel codegen
     uint32_t      single_threaded;
     uint32_t      sym_hash_ro;    // 1 during parallel Phase 3B (sym_hash is immutable -> L1D-cached non-volatile reads!)
+    uint32_t      parse_canon_mode; // 1 during parallel AArch64 ParseIR (header-tagged rodata/data, append-only custom_secs)
     uint64_t      compile_flags;
     A64Warnings   warnings;
 
@@ -936,11 +937,40 @@ __device__ inline uint32_t tu_alloc_aligned(TuEnv& env, uint32_t* size_ptr, uint
     return 0;
 }
 
+__device__ inline uint32_t tu_alloc_tagged(
+    TuEnv& env, uint32_t* size_ptr, uint32_t cap, uint8_t* buf, uint32_t bytes, uint32_t align)
+{
+    if (align == 0) align = 1u;
+    if (buf && (align & (align - 1u)) == 0 && bytes <= 0x3FFFFFFFu) {
+        uint32_t a = (align < 4u) ? 4u : align;
+        uint32_t padded = bytes ? ((bytes + 3u) & ~3u) : 4u;
+        uint32_t old = *size_ptr;
+        while (old <= cap) {
+            uint64_t off64 = ((uint64_t)old + 8ULL + (uint64_t)(a - 1u)) & ~((uint64_t)(a - 1u));
+            if (off64 > cap || padded > cap - (uint32_t)off64) break;
+            uint32_t off = (uint32_t)off64;
+            uint32_t prev = atomicCAS(size_ptr, old, off + padded);
+            if (prev == old) {
+                uint32_t hdr[2] = {bytes, align};
+                memcpy(buf + off - 8u, hdr, 8u);
+                return off;
+            }
+            old = prev;
+        }
+    }
+    atomicExch(&env.storage_exhausted, 1u);
+    return 0u;
+}
+
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (env.parse_canon_mode && !env.single_threaded)
+        return tu_alloc_tagged(env, &env.rodata_size, env.rodata_cap, env.rodata, bytes, align);
     return tu_alloc_aligned(env,&env.rodata_size, env.rodata_cap, bytes, align);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (env.parse_canon_mode && !env.single_threaded)
+        return tu_alloc_tagged(env, &env.data_size, env.data_cap, env.data, bytes, align);
     return tu_alloc_aligned(env,&env.data_size, env.data_cap, bytes, align);
 }
 
@@ -987,6 +1017,28 @@ __device__ inline uint16_t tu_get_or_add_custom_sec(
                        (name_len >= 8 && dev_streq_cstr(nm, 8, ".discard"));
     bool force_nobits = is_nobits && (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss"));
     bool want_write = !asm_data && !is_exec && (force_write || !is_const);
+
+    if (env.parse_canon_mode && !env.single_threaded) {
+        uint32_t idx = atomicAdd(&env.num_custom_secs, 1u);
+        if (idx >= env.max_custom_secs) {
+            atomicExch(&env.storage_exhausted, 1u);
+            return is_exec ? SEC_TEXT : SEC_DATA;
+        }
+        CustomSecRec& cs = env.custom_secs[idx];
+        cs.name_hash = h;
+        cs.name_off  = name_off;
+        cs.name_len  = name_len;
+        cs.is_exec   = is_exec ? 1 : 0;
+        cs.is_write  = want_write ? 1 : 0;
+        cs.is_nobits = force_nobits ? 1 : 0;
+        cs.is_tls    = 0;
+        cs.asm_data  = asm_data;
+        cs.merge_strings = merge_strings;
+        cs.align     = align ? align : 1;
+        cs.size      = 0;
+        cs.reloc_cnt = 0;
+        return (uint16_t)(SEC_FIRST_CUSTOM + idx);
+    }
 
     uint32_t cur_n = env.single_threaded ? env.num_custom_secs : *((volatile uint32_t*)&env.num_custom_secs);
     for (uint32_t i = 0; i < cur_n && i < env.max_custom_secs; i++) {

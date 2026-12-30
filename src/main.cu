@@ -68,6 +68,7 @@ struct CliOpts {
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
+    bool batch_size_explicit = false;
     bool profile = false;
     bool compile_only = false;
     bool preprocess_only = false;
@@ -574,7 +575,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
-        else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
+        else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; opt.batch_size_explicit = true; }
         else if (a == "--profile") { opt.profile = true; }
         else if (a == "--arch=A" || a == "--arch=a") { opt.arch = ARCH_A_TU_THREAD; }
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
@@ -1352,7 +1353,13 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             if (out_dir_fd >= 0) ::close(out_dir_fd);
             return 1;
         }
-        if (all_tu_fids.size() > opt.batch_size) {
+        uint32_t pre_batch = opt.batch_size;
+        if (!opt.batch_size_explicit && daemon) {
+            size_t vram = gpu_dev_info().vram_bytes;
+            if (vram >= (64ULL << 30))      pre_batch = 400u;
+            else if (vram >= (32ULL << 30)) pre_batch = 256u;
+        }
+        if (all_tu_fids.size() > pre_batch) {
             vfs_b.compute_tu_tail_weights(all_tu_fids, tu_tail_weights);
         }
 
@@ -1388,7 +1395,13 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     tot.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     uint32_t total_tus = (uint32_t)all_tu_fids.size();
-    uint32_t num_waves = (total_tus + opt.batch_size - 1) / opt.batch_size;
+    uint32_t batch_size = opt.batch_size;
+    if (!opt.batch_size_explicit && total_tus > batch_size) {
+        size_t vram = gpu_dev_info().vram_bytes;
+        if (vram >= (64ULL << 30))      batch_size = 400u;
+        else if (vram >= (32ULL << 30)) batch_size = 256u;
+    }
+    uint32_t num_waves = (total_tus + batch_size - 1) / batch_size;
     const char* arch_name = (opt.arch == ARCH_A_TU_THREAD) ? "A" :
                             (opt.arch == ARCH_B_TU_WARP)   ? "B" :
                             (opt.arch == ARCH_C_FUNC_DIRECT) ? "C" : "D";
@@ -1407,7 +1420,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             return a < b;
         });
         uint32_t early_waves = num_waves - 1;
-        uint32_t early_cnt   = early_waves * opt.batch_size;
+        uint32_t early_cnt   = early_waves * batch_size;
         uint32_t last_cnt    = total_tus - early_cnt;
         // Final wave gets the lightest/purest `last_cnt` TUs
         for (uint32_t i = 0; i < last_cnt; i++) {
@@ -1417,7 +1430,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         std::vector<uint32_t> w_fill(early_waves, 0);
         for (uint32_t r = 0; r < early_cnt; r++) {
             uint32_t w = r % early_waves;
-            wave_order[w * opt.batch_size + w_fill[w]++] = sorted_idx[r];
+            wave_order[w * batch_size + w_fill[w]++] = sorted_idx[r];
         }
     }
 
@@ -1491,7 +1504,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         ~OutdirPrecreator() { join_all(); }
     } precreator;
     if (!opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
-        precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
+        precreator.start(out_dir_fd, all_rel_names, batch_size, num_waves);
     }
 
     // Fast D2H host buffers:
@@ -1512,7 +1525,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
         size_t cap_hi = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
         size_t est = (total_tus >= 32)
-                         ? std::min(cap_hi, std::max<size_t>(16ULL * 1024 * 1024, (size_t)opt.batch_size * 240ULL * 1024ULL))
+                         ? std::min(cap_hi, std::max<size_t>(16ULL * 1024 * 1024, (size_t)batch_size * 240ULL * 1024ULL))
                          : (8ULL * 1024 * 1024);
         h_pinned_cap = (est + 4095u) & ~size_t(4095u);
         h_pinned_is_mmap = true;
@@ -1619,8 +1632,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     int8_t* d_tu_pch_id = nullptr;
     if (active_pch && active_pch->num_pchs > 0) {
-        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(opt.batch_size);
-        else CUDA_CHECK(cudaMalloc(&d_tu_pch_id, opt.batch_size));
+        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(batch_size);
+        else CUDA_CHECK(cudaMalloc(&d_tu_pch_id, batch_size));
         if (getenv("GPUCC_TRACE")) {
             uint32_t nbad = 0, assigned = 0;
             for (uint8_t b : active_pch->bad_pchs) if (b) nbad++;
@@ -1635,8 +1648,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     double async_wait_ms = 0.0;
 
     TuDesc* d_tus = nullptr;
-    if (daemon) d_tus = daemon->ensure_d_tus(opt.batch_size);
-    else CUDA_CHECK(cudaMalloc(&d_tus, sizeof(TuDesc) * opt.batch_size));
+    if (daemon) d_tus = daemon->ensure_d_tus(batch_size);
+    else CUDA_CHECK(cudaMalloc(&d_tus, sizeof(TuDesc) * batch_size));
 
     TokenStreamSoA local_ts{};
     TokenStreamSoA& ts = daemon ? daemon->ts : local_ts;
@@ -1644,8 +1657,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
     for (uint32_t w = 0; w < num_waves; w++) {
         auto tw_s0 = std::chrono::high_resolution_clock::now();
-        uint32_t w_start = w * opt.batch_size;
-        uint32_t w_count = (w_start + opt.batch_size <= total_tus) ? opt.batch_size : (total_tus - w_start);
+        uint32_t w_start = w * batch_size;
+        uint32_t w_count = (w_start + batch_size <= total_tus) ? batch_size : (total_tus - w_start);
         int slot = (int)(w & 1);
 
         std::vector<TuDesc> h_tus(w_count);
