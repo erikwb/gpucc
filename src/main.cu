@@ -761,10 +761,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-data-sections") opt.compile_flags &= ~CF_DATA_SECTIONS;
         else if (a == "-fvisibility=hidden") opt.compile_flags |= CF_VIS_HIDDEN;
         else if (a == "-fvisibility=default") opt.compile_flags &= ~CF_VIS_HIDDEN;
-        else if (a == "-falign-functions=8" || a == "-falign-functions=16" || a == "-falign-functions=32") {
+        else if (a == "-falign-functions=4" || a == "-falign-functions=8" ||
+                 a == "-falign-functions=16" || a == "-falign-functions=32") {
             opt.compile_flags &= ~(CF_ALIGN_8 | CF_ALIGN_16 | CF_ALIGN_32);
-            opt.compile_flags |= a == "-falign-functions=8" ? CF_ALIGN_8 :
-                                 a == "-falign-functions=16" ? CF_ALIGN_16 : CF_ALIGN_32;
+            if (a != "-falign-functions=4") {
+                opt.compile_flags |= a == "-falign-functions=8" ? CF_ALIGN_8 :
+                                     a == "-falign-functions=16" ? CF_ALIGN_16 : CF_ALIGN_32;
+            }
         }
         else if (a == "-flto" || a.rfind("-flto=", 0) == 0) lto = true;
         else if (a == "-fno-lto") lto = false;

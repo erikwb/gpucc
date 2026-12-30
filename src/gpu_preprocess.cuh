@@ -2892,7 +2892,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     else { for (int k = 0; k < nargs; k++) arg_bytes += arg_len[k]; }
     uint32_t avail = (scr.pos < scr.cap) ? (scr.cap - scr.pos) : 0u;
     uint32_t want  = m.body_len * 2u + arg_bytes * 4u + 65536u;
-    if (want > 196608u) want = 196608u;
+    if (want > 524288u) want = 524288u;
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
     uint32_t sub_cap = 0;
     char* sub_buf = scr.alloc(want, sub_cap);
@@ -8600,8 +8600,8 @@ __global__ void k_pp_clone_template(
     uint4*       hd = (uint4*)dst.hash_head;
     for (uint32_t i = threadIdx.x; i < h8; i += blockDim.x) hd[i] = hs[i];
 
-    // Copy active PpMacroVer entries (16B each == uint4!)
-    uint32_t nm = src.num_macros;
+    // Copy active PpMacroVer entries (16B each == uint4!), clamped to dst.max_macros
+    uint32_t nm = (src.num_macros < dst.max_macros) ? src.num_macros : dst.max_macros;
     const uint4* ms = (const uint4*)src.macros;
     uint4*       md = (uint4*)dst.macros;
     for (uint32_t i = threadIdx.x; i < nm; i += blockDim.x) md[i] = ms[i];
@@ -8616,9 +8616,9 @@ __global__ void k_pp_clone_template(
     for (uint32_t i = threadIdx.x; i < once_words; i += blockDim.x) dst.pragma_once[i] = src.pragma_once[i];
 
     if (threadIdx.x == 0) {
-        dst.num_macros = src.num_macros;
+        dst.num_macros = nm;
         dst.epoch      = src.epoch;
-        dst.err_code   = src.err_code;
+        dst.err_code   = (src.num_macros > dst.max_macros && !src.err_code) ? -11 : src.err_code;
         dst.undef_dir  = src.undef_dir;
         dst.pragma_dir  = src.pragma_dir;
     }
@@ -12314,7 +12314,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 
     // Build Template Snapshot (CLI -D predefs + -include forced headers ONCE!)
     uint32_t once_words = (vfs.num_files + 31) / 32 + 1;
-    uint32_t tmpl_max_macros = linux_hdrs ? 49152u : 16384u;
+    bool hi_vram_pp = (gpu_dev_info().vram_bytes >= (20ULL << 30));
+    uint32_t tmpl_max_macros = linux_hdrs ? (hi_vram_pp ? 65534u : 49152u) : 16384u;
     C.tmpl_hash_cap   = want_hash_cap;
     C.tmpl_once_words = once_words;
 
@@ -12580,8 +12581,9 @@ inline bool run_gpu_preprocessor(
     // without forced includes. For small waves the full 16-bit index
     // range costs at most 16 MiB. A saved PCH must still fit a later
     // large wave, whose state is initialized by k_pp_clone_template.
+    const bool hi_vram_pp = (gpu_dev_info().vram_bytes >= (20ULL << 30));
     const uint32_t max_macros_per_tu = !save_as_pchs && num_tus<=16u
-        ? 65534u : (linux_hdrs ? 49152u : 16384u);
+        ? 65534u : (linux_hdrs ? (hi_vram_pp ? 65534u : 49152u) : 16384u);
     const uint32_t once_words        = C.tmpl_once_words;
     const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u);
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
@@ -12954,8 +12956,8 @@ inline bool run_gpu_preprocessor(
             if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
             if (stage_cap > 512ULL * 1024 * 1024) stage_cap = 512ULL * 1024 * 1024;
             d_stage_buf = C.stage_buf.ensure<char>(stage_cap);
-            const uint32_t exp_scratch_sz  = vfs.strict_pp ? 1048576u : 524288u;
-            const uint32_t worker_out_cap  = 393216u;
+            const uint32_t exp_scratch_sz  = vfs.strict_pp ? (hi_vram_pp ? 2097152u : 1048576u) : 524288u;
+            const uint32_t worker_out_cap  = (vfs.strict_pp && hi_vram_pp) ? 1048576u : 393216u;
 
             PpCounters counters{};
             if (vfs.strict_pp) {
@@ -13203,7 +13205,8 @@ inline void run_gpu_pp_refresh_pch_states(
     pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;
+    const bool hi_vram_pp            = (gpu_dev_info().vram_bytes >= (20ULL << 30));
+    const uint32_t max_macros_per_tu = linux_hdrs ? (hi_vram_pp ? 65534u : 49152u) : 16384u;
     const uint32_t once_words        = C.tmpl_once_words;
     const uint32_t max_chunks_per_tu = 65536u;
     const uint32_t skel_scratch_sz   = 65536u;

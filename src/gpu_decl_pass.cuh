@@ -5692,7 +5692,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (is_alias) sr.is_defined = 1;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
-                        if (env.types[decl_tid].is_complete) env.syms[sid].type_id = decl_tid;
+                        if (env.types[decl_tid].is_complete || env.syms[sid].type_id == TID_VOID) env.syms[sid].type_id = decl_tid;
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                         if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;
@@ -8060,6 +8060,8 @@ __device__ inline void exec_top_asm_fast_dev(
         if (try_emit_export_symbol_dev(env, ts.d_src, buf, w)) return;
         if (try_emit_initcall_dev(env, ts.d_src, buf, w)) return;
         if (try_emit_a64_module_asm_dev(env, ts.d_src, buf, w)) return;
+    } else if (p0 + 12u <= w && dev_streq_cstr(buf + p0, 12u, ".pushsection")) {
+        if (try_emit_a64_module_asm_dev(env, ts.d_src, buf, w)) return;
     }
     if (!at_cap) {
         env.asm_text_used = aoff + w + 1u;
@@ -8342,7 +8344,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
         sr.type_id = btid; sr.kind = SYM_VAR; sr.linkage = LINK_EXTERN;
         tu_add_sym(env, env.sym_hash, sr);
-    } else if (env.types[btid].is_complete) {
+    } else if (env.types[btid].is_complete || env.syms[sid].type_id == TID_VOID) {
         env.syms[sid].type_id = btid;
         tu_hot_update_sym(env, nh, nl, sid, SYM_VAR, btid);
     }
@@ -11128,7 +11130,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 if (is_alias) sr.is_defined = 1;
                                 sid = tu_add_sym(env, env.sym_hash, sr);
                             } else {
-                                if (env.types[decl_tid].is_complete) {
+                                if (env.types[decl_tid].is_complete || env.syms[sid].type_id == TID_VOID) {
                                     env.syms[sid].type_id = decl_tid;
                                     tu_hot_update_sym(env, nh, nl, sid, SYM_VAR, decl_tid);
                                 }

@@ -7213,7 +7213,10 @@ static void run_arch_d_pipeline(
         CUDA_CHECK(cub::DeviceReduce::Sum(d_tmp, tb_r, d_keys_in, d_sum_toks, total_funcs));
         uint32_t sum_toks = 0;
         CUDA_CHECK(cudaMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
+        bool hi_vram_ir = (gpu_dev_info().vram_bytes >= (20ULL << 30));
+        exact_ir_need  = (uint64_t)sum_toks * (hi_vram_ir ? 12ULL : 6ULL) +
+                         (uint64_t)total_funcs * (hi_vram_ir ? 2048ULL : 1536ULL) +
+                         (hi_vram_ir ? 16ULL : 8ULL) * 1024 * 1024;
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)total_funcs * 64ULL  + 4096ULL;
     }
     uint64_t max_ir_cap      = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (256ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
