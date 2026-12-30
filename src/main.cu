@@ -1538,7 +1538,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         launch_bg_pin();
         bg_reg_started = true;
         int n_slots = (num_waves > 1) ? 2 : 1;
-        bg_reg_thr = std::thread([&]() {
+        bg_reg_thr = std::thread([&, n_slots]() {
             if (bg_pin_thr.joinable()) bg_pin_thr.join();
             for (int s = 0; s < n_slots; s++) {
                 if (h_pinned[s]) {
@@ -2234,7 +2234,11 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
 
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
-        std::vector<std::string> args = { (opt.compile_flags & CF_AARCH64) ? "aarch64-linux-gnu-gcc" : "cc" };
+        const char* linker = "cc";
+#if !defined(__aarch64__)
+        if (opt.compile_flags & CF_AARCH64) linker = "aarch64-linux-gnu-gcc";
+#endif
+        std::vector<std::string> args = { linker };
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");

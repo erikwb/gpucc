@@ -775,9 +775,18 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
     posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
     pid_t cpid = -1;
+#if defined(__aarch64__)
+    char* argv[] = { (char*)"llvm-mc", (char*)"-triple=x86_64-unknown-linux-gnu", (char*)"-filetype=obj", (char*)"-o", opath, nullptr };
+    int rc = posix_spawnp(&cpid, "llvm-mc", &fa, nullptr, argv, environ);
+    if (rc != 0) {
+        char* argv_as[] = { (char*)"x86_64-linux-gnu-as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
+        rc = posix_spawnp(&cpid, "x86_64-linux-gnu-as", &fa, nullptr, argv_as, environ);
+    }
+#else
+    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
     int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
+#endif
     posix_spawn_file_actions_destroy(&fa);
     close(pfd[0]);
 

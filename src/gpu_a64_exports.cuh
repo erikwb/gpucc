@@ -281,7 +281,7 @@ __device__ inline bool record(const TokenStreamSoA& ts, ParseScratch& s, unsigne
     } else if (!modinfo(c,name,data)) return false;
     if (c.i!=end) return false;
     unsigned size=name.n+data.n+2;
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     unsigned off=atomicAdd(&s.used,size);
 #else
     unsigned off=s.used;
@@ -307,7 +307,7 @@ __device__ inline bool unique(ParseScratch& s, unsigned id) {
     unsigned h=unsigned(fnv1a_hash(p,key.len));
     for (unsigned probe=0; probe<max_probes; ++probe) {
         unsigned& slot=s.slots[(h+probe)&(hash_size-1)];
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         unsigned old=atomicCAS(&slot,0u,id+1);
 #else
         unsigned old=slot;
@@ -361,7 +361,7 @@ __device__ inline bool parse(const TokenStreamSoA& ts, unsigned first, Table& t,
     return true;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 // All threads of a single 1D block participate. The table and scratch
 // must be shared by the block. Only thread zero publishes the result.
 __device__ inline bool parse_block(const TokenStreamSoA& ts, unsigned first, Table& t, ParseScratch& s) {

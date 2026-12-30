@@ -31,11 +31,17 @@ namespace fs = std::filesystem;
 // under /usr/include, after the cross sysroot and target-specific headers.
 // Keep host headers out of standalone cross toolchains.
 inline void arm64_system_dirs(std::vector<std::string>& dirs) {
-    dirs.push_back("/usr/aarch64-linux-gnu/include");
+    if (::access("/usr/aarch64-linux-gnu/include", X_OK) == 0)
+        dirs.push_back("/usr/aarch64-linux-gnu/include");
     if (::access("/usr/include/aarch64-linux-gnu", X_OK) == 0) {
         dirs.push_back("/usr/include/aarch64-linux-gnu");
         dirs.push_back("/usr/include");
     }
+#ifdef __aarch64__
+    else if (::access("/usr/aarch64-linux-gnu/include", X_OK) != 0) {
+        dirs.push_back("/usr/include");
+    }
+#endif
 }
 
 struct MultiPchPlan {

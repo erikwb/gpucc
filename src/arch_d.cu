@@ -4714,6 +4714,7 @@ __global__ void k_mini_gas_count(
         s_tot[5] = top_b;
         s_tot[4] = top_b;
     }
+    __syncthreads();
 
     const TuDesc& td = d_tus[tu];
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
@@ -6121,7 +6122,11 @@ static void run_arch_d_pipeline(
                          cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
     cudaFuncSetAttribute((const void*)k_arch_d_parse_to_ir<true, true>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
+#ifdef __HIP_PLATFORM_AURORA__
+    uint32_t parse_wps = 12u;
+#else
     uint32_t parse_wps = 20u;
+#endif
     if (const char* wps_env = getenv("GPUCC_PARSE_WPS")) {
         int v = atoi(wps_env);
         if (v >= 2 && v <= 24) parse_wps = (uint32_t)v;

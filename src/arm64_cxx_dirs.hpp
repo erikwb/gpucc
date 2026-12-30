@@ -29,10 +29,20 @@ inline void arm64_cxx_dirs(std::vector<std::string>& dirs,
                 } else { digits=false; break; }
             }
             if (!digits || !version[0] || version<=best) continue;
-            auto abi=path/"aarch64-linux-gnu";
-            if (base==root/"include/c++") abi=root/"include/aarch64-linux-gnu/c++"/suffix;
+            fs::path abi;
+            if (base==root/"include/c++") {
+                for (const auto& cand : {
+                         root/"include/aarch64-linux-gnu/c++"/suffix,
+                         path/"aarch64-linux-gnu",
+                         path/"aarch64-unknown-linux-gnu"}) {
+                    std::error_code e2;
+                    if (fs::is_regular_file(cand/"bits/c++config.h",e2)) { abi=cand; break; }
+                }
+            } else {
+                abi=path/"aarch64-linux-gnu";
+            }
             std::error_code error;
-            if (!fs::is_regular_file(abi/"bits/c++config.h",error) ||
+            if (abi.empty() || !fs::is_regular_file(abi/"bits/c++config.h",error) ||
                 !fs::is_regular_file(path/"cstddef",error)) continue;
             generic=path;
             target=abi;

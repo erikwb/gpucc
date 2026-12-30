@@ -361,7 +361,10 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base < env.max_types) {
         uint32_t cached = env.single_threaded ? env.types[base].ptr_tid
                                               : *((const volatile uint32_t*)&env.types[base].ptr_tid);
-        if (cached != UINT32_MAX && cached < env.max_types) return cached;
+        if (cached != UINT32_MAX && cached < env.max_types) {
+            if (!env.single_threaded) __threadfence();
+            return cached;
+        }
     }
     TypeRec t{};
     t.kind = TY_PTR; t.is_unsigned = 1; t.is_complete = 1; t.size = 8; t.align = 8; t.base = base;
@@ -372,7 +375,10 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
         } else {
             __threadfence();
             uint32_t prev = atomicCAS(&env.types[base].ptr_tid, UINT32_MAX, id);
-            if (prev != UINT32_MAX && prev < env.max_types) return prev;
+            if (prev != UINT32_MAX && prev < env.max_types) {
+                __threadfence();
+                return prev;
+            }
         }
     }
     return id;
