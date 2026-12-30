@@ -5649,6 +5649,10 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
+                        if (env.syms[sid].kind == SYM_FUNC && env.syms[sid].type_id == TID_VOID) {
+                            env.syms[sid].type_id = decl_tid;
+                            tu_hot_update_sym(env, nh, nl, sid, SYM_FUNC, decl_tid);
+                        }
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                         if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;
@@ -7618,7 +7622,7 @@ __device__ inline void warp_flush_func_batch_inline(
     // Also check if any lane's pre-existing symbol is non-func, already defined def, or near job-cap limit
     uint32_t safe_jlim = (max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : 0u;
     bool near_jcap = (lane == 0) && (io_n_jobs + 32u >= safe_jlim);
-    bool tricky = near_jcap || dup_in_batch || (active && sid >= 0 && (env.syms[sid].kind != SYM_FUNC || (end_kind == 2 && env.syms[sid].is_defined)));
+    bool tricky = near_jcap || dup_in_batch || (active && sid >= 0 && (env.syms[sid].kind != SYM_FUNC || (end_kind == 1 && env.syms[sid].type_id == TID_VOID) || (end_kind == 2 && env.syms[sid].is_defined)));
     if (__ballot_sync(0xFFFFFFFFu, tricky) != 0u) {
         // Rare batch with intra-batch duplicate (e.g. proto + def in same 32-func window): handle in exact order on lane 0!
         if (lane == 0) {
@@ -7634,6 +7638,20 @@ __device__ inline void warp_flush_func_batch_inline(
                 if (ek == 1) {
                     if (s >= 0) {
                         if (env.syms[s].kind == SYM_FUNC && (qf & SF_WEAK)) env.syms[s].is_weak = 1;
+                        if (env.syms[s].kind == SYM_FUNC && env.syms[s].type_id == TID_VOID) {
+                            if (io_chunk_rem == 0u) {
+                                uint32_t b = atomicAdd(deferred_count, 32u);
+                                if (b < max_deferred) { io_chunk_base = b; io_chunk_rem = (b + 32u <= max_deferred) ? 32u : (max_deferred - b); }
+                            }
+                            if (io_chunk_rem > 0u) {
+                                uint32_t didx = io_chunk_base++; io_chunk_rem--;
+                                env.syms[s].type_id = UINT32_MAX;
+                                env.syms[s].val = (int64_t)didx;
+                                tu_hot_update_sym(env, h, l, s, SYM_FUNC, UINT32_MAX);
+                                deferred_arr[didx] = {tu_id, ws.fb_start[i], ws.fb_end[i] + 1u, UINT32_MAX,
+                                                      (uint32_t)s, UINT32_MAX, 0, 0, qf};
+                            }
+                        }
                     } else {
                         if (io_chunk_rem == 0u) {
                             uint32_t b = atomicAdd(deferred_count, 32u);
@@ -11066,6 +11084,10 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 tu_add_sym(env, env.sym_hash, sr);
                             } else {
+                                if (env.syms[sid].kind == SYM_FUNC && env.syms[sid].type_id == TID_VOID) {
+                                    env.syms[sid].type_id = decl_tid;
+                                    tu_hot_update_sym(env, nh, nl, sid, SYM_FUNC, decl_tid);
+                                }
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                                 if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                                 if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;

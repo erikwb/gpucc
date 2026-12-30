@@ -165,6 +165,7 @@ struct A64SysReg {
         if (!write && reg("midr_el1")) return 0xc000;
         if (!write && reg("mpidr_el1")) return 0xc005;
         if (!write && reg("revidr_el1")) return 0xc006;
+        if (!write && reg("isr_el1")) return 0xc608;
         if (!write && reg("currentel")) return 0xc212;
         if (!write && reg("cntvct_el0")) return 0xdf02;
         if (!write && reg("cntpct_el0")) return 0xdf01;
@@ -348,6 +349,75 @@ struct A64TlbiInsn {
         if (eq("rvale2is"))    return {0xd50c82a8u, true};
         if (eq("ripas2e1is"))  return {0xd50c8048u, true};
         if (eq("ripas2le1is")) return {0xd50c80c8u, true};
+        return {};
+    }
+};
+
+// AArch64 `dc <op>, %0` cache maintenance templates (Rt = x8).
+struct A64DcInsn {
+    uint32_t word;
+
+    __device__ __noinline__ static A64DcInsn parse(const char* text, unsigned len) {
+        unsigned i = 0;
+        auto hsp = [&]() { while (i < len && (text[i] == ' ' || text[i] == '\t')) ++i; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = i;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            i = j;
+            return true;
+        };
+        if (take(".arch")) {
+            if (i >= len || (text[i] != ' ' && text[i] != '\t')) return {};
+            while (i < len && text[i] != '\n') ++i;
+            if (i >= len) return {};
+            ++i;
+        }
+        while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n')) ++i;
+        if (!take("dc") || i >= len || (text[i] != ' ' && text[i] != '\t')) return {};
+        hsp();
+        char op[16];
+        unsigned nn = 0;
+        while (i < len && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z') ||
+                           (text[i] >= '0' && text[i] <= '9'))) {
+            if (nn == sizeof(op)) return {};
+            char c = text[i++];
+            op[nn++] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+        }
+        if (!nn) return {};
+        if (!take(",") || (!take("%x0") && !take("%0"))) return {};
+        while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n')) ++i;
+        if (i != len) return {};
+
+        auto eq = [&](const char* s) { return dev_streq_cstr(op, nn, s); };
+        if (eq("ivac"))    return {0xd5087628u};
+        if (eq("isw"))     return {0xd5087648u};
+        if (eq("csw"))     return {0xd5087a48u};
+        if (eq("cisw"))    return {0xd5087e48u};
+        if (eq("zva"))     return {0xd50b7428u};
+        if (eq("cvac"))    return {0xd50b7a28u};
+        if (eq("cvau"))    return {0xd50b7b28u};
+        if (eq("cvap"))    return {0xd50b7c28u};
+        if (eq("cvadp"))   return {0xd50b7d28u};
+        if (eq("civac"))   return {0xd50b7e28u};
+        if (eq("igvac"))   return {0xd5087668u};
+        if (eq("igsw"))    return {0xd5087688u};
+        if (eq("igdvac"))  return {0xd50876a8u};
+        if (eq("igdsw"))   return {0xd50876c8u};
+        if (eq("cgvac"))   return {0xd50b7a68u};
+        if (eq("cgsw"))    return {0xd5087a88u};
+        if (eq("cgdvac"))  return {0xd50b7aa8u};
+        if (eq("cgdsw"))   return {0xd5087ac8u};
+        if (eq("cgvap"))   return {0xd50b7c68u};
+        if (eq("cgdvap"))  return {0xd50b7ca8u};
+        if (eq("cgvadp"))  return {0xd50b7d68u};
+        if (eq("cgdvadp")) return {0xd50b7da8u};
+        if (eq("cigvac"))  return {0xd50b7e68u};
+        if (eq("cigsw"))   return {0xd5087e88u};
+        if (eq("cigdvac")) return {0xd50b7ea8u};
+        if (eq("cigdsw"))  return {0xd5087ec8u};
+        if (eq("gva"))     return {0xd50b7468u};
+        if (eq("gzva"))    return {0xd50b7488u};
         return {};
     }
 };

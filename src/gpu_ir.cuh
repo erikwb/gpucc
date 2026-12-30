@@ -226,6 +226,9 @@ struct X64IrRec {
     __device__ void a64_system(uint32_t word, unsigned site = 0, uint8_t is_alt = 0) {
         emit_ir(IR_A64_SYSTEM, is_alt, 0, word, site);
     }
+    __device__ void a64_align(uint32_t bytes) {
+        emit_ir(IR_A64_SYSTEM, 2, 0, bytes, 0);
+    }
     __device__ uint32_t a64_jump_label(bool branch, unsigned site) {
         return emit_ir(IR_A64_JUMP_LABEL,branch,0,UINT32_MAX,site);
     }
@@ -410,6 +413,7 @@ struct X64IrRec {
 // Kernel D2: GPU Peephole Optimizer + Compare-Branch Fusion + Hot-Local Register Allocation!
 // ============================================================
 constexpr uint32_t FJ_EARLY_REGALLOC = 1u << 11;
+constexpr uint32_t FJ_ALIGN64        = 1u << 12;
 
 struct IrFuncMeta {
     uint32_t ir_off;

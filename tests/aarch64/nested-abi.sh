@@ -110,10 +110,27 @@ for opt in -O0 -O3; do
     aarch64-linux-gnu-gcc -Wno-psabi -O2 -static "$tmp/check.c" "$tmp/api.o" -o "$tmp/test"
     timeout 15 qemu-aarch64-static "$tmp/test"
 done
-cat >"$tmp/unsupported.c" <<'SRC'
-// Five nested doubles exceed the HFA limit.
+cat >"$tmp/nested_fp_api.c" <<'SRC'
+// Five nested doubles exceed the 4-element HFA limit and pass indirectly.
 struct nested_fp { struct pair { double x, y; } pair[2]; double extra; };
-double f(struct nested_fp s) { return s.pair[1].x; }
+double f_nested_fp(struct nested_fp s) { return s.pair[1].x + s.extra; }
+SRC
+cat >"$tmp/nested_fp_check.c" <<'SRC'
+struct nested_fp { struct pair { double x, y; } pair[2]; double extra; };
+extern double f_nested_fp(struct nested_fp s);
+int main(void) {
+    struct nested_fp s = {{{1.5, 2.25}, {3.75, 4.5}}, 5.125};
+    return f_nested_fp(s) == 8.875 ? 0 : 1;
+}
+SRC
+"${target[@]}" -O2 "$tmp/nested_fp_api.c" -o "$tmp/nested_fp_api.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/nested_fp_check.c" "$tmp/nested_fp_api.o" -o "$tmp/nested_fp_test"
+timeout 15 qemu-aarch64-static "$tmp/nested_fp_test"
+
+cat >"$tmp/unsupported.c" <<'SRC'
+// Over-aligned >16B FP aggregate stays rejected (align > 8).
+struct over_aligned_fp { __attribute__((aligned(16))) double v[3]; };
+double f(struct over_aligned_fp s) { return s.v[1]; }
 SRC
 if "${target[@]}" "$tmp/unsupported.c" -o "$tmp/bad.o" 2>"$tmp/log"; then exit 1; fi
 grep -F 'unsupported aggregate' "$tmp/log"

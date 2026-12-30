@@ -16,7 +16,7 @@ static __device__ __noinline__ Annotation annotation(
                            ts.d_src+ts.d_off[use],ts.d_len[use]);
     if (sid<0) return {};
     const SymRec& s=env.syms[sid];
-    if ((s.name_off & 0xc0000000u) || (s.kind!=SYM_FUNC && s.kind!=SYM_VAR)) return {};
+    if ((s.name_off & (env.pch_src ? 0xc0000000u : 0x80000000u)) || (s.kind!=SYM_FUNC && s.kind!=SYM_VAR)) return {};
     unsigned lo=start, hi=end;
     while (lo<hi) {
         unsigned m=lo+(hi-lo)/2;

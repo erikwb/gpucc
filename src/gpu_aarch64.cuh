@@ -197,8 +197,19 @@ struct A64Emitter {
             unsigned extra = 0;
             for (unsigned i=0; i<count; ++i) {
                 unsigned old = offsets[i];
-                offsets[i] = (old & ~mark) + extra;
-                extra += old >> 31;
+                unsigned old_pos = old & ~mark;
+                unsigned new_pos = old_pos + extra;
+                offsets[i] = new_pos;
+                if (ops[i].op == IR_A64_SYSTEM && ops[i].r1 == 2) {
+                    unsigned align_w = (unsigned)ops[i].imm / 4u;
+                    if (align_w > 1u) {
+                        unsigned old_pad = (align_w - (old_pos % align_w)) % align_w;
+                        unsigned new_pad = (align_w - (new_pos % align_w)) % align_w;
+                        extra = (unsigned)((int)extra + (int)new_pad - (int)old_pad);
+                    }
+                } else {
+                    extra += old >> 31;
+                }
             }
             pos += extra;
         }
@@ -320,7 +331,16 @@ struct A64Emitter {
             emit(a64_vector_narrows(op) ? 0xfd000150 : 0x3d800150); // str d16 or q16,[x10]
             break;
         }
-        case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
+        case IR_A64_SYSTEM:
+            if (o.r1 == 2) {
+                unsigned align_w = (unsigned)o.imm / 4u;
+                if (align_w > 1u) {
+                    while (pos % align_w) emit(0xd503201fu);
+                }
+            } else {
+                emit((uint32_t)o.imm);
+            }
+            break;
         case IR_A64_RMW:
             A64Rmw::lower(*this,o.r1,o.r2,o.imm);
             break;
@@ -606,7 +626,8 @@ static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
         for (unsigned i=threadIdx.x; i<env.num_syms && i<env.max_syms; i+=blockDim.x) {
             const SymRec& s=env.syms[i];
             if (s.kind!=SYM_VAR || s.linkage!=LINK_STATIC || !s.is_defined || !s.read_only ||
-                s.retain_object || s.is_alias || s.is_referenced || (s.name_off & 0xc0000000u)) continue;
+                s.retain_object || s.is_alias || s.is_referenced ||
+                (s.name_off & (env.pch_src ? 0xc0000000u : 0x80000000u))) continue;
             if (!env.warnings.check_header_constants && ts.pp_count) {
                 unsigned lo=0, hi=ts.pp_count;
                 while (lo<hi) {
@@ -736,7 +757,8 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
         (env.compile_flags & CF_ERR_IMPLICIT_INT)) {
         for (unsigned i=threadIdx.x; i<env.num_syms && i<env.max_syms; i+=blockDim.x) {
             const SymRec& s = env.syms[i];
-            if ((s.kind!=SYM_FUNC && s.kind!=SYM_VAR) || (s.name_off & 0xc0000000u)) continue;
+            if ((s.kind!=SYM_FUNC && s.kind!=SYM_VAR) ||
+                (s.name_off & (env.pch_src ? 0xc0000000u : 0x80000000u))) continue;
             unsigned lo=td.tok_start, hi=end;
             while (lo<hi) {
                 unsigned mid=lo+(hi-lo)/2;
@@ -1351,6 +1373,8 @@ static __global__ void k_arch_d_lower_a64(
             if (site.capability & 0x10000u) alt_extra_words += site.alt_len / 4u;
         } else if (ops[i].op==IR_A64_SYSTEM && ops[i].r1==1 && ops[i].aux) {
             alt_extra_words += a64_jump_site(env,ops[i].aux).alt_len / 4u;
+        } else if (ops[i].op==IR_A64_SYSTEM && ops[i].r1==2) {
+            job.func_flags |= FJ_ALIGN64;
         }
         if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
         a.lower(ops[i],fm,off);
@@ -1359,6 +1383,7 @@ static __global__ void k_arch_d_lower_a64(
         a.relax(ops,fm.ir_len,off);
     if (!a.error && !sibling && !simple && !guarded) a.pos += alt_extra_words;
     if (!a.error) {
+        unsigned pass1_pos=a.pos;
         unsigned bytes=a.pos*4, nr=a.nr;
         unsigned co=atomicAdd(bumps+2,(bytes+15u)&~15u), ro=atomicAdd(bumps+3,nr);
         if (bytes>code_cap || co>code_cap-bytes || nr>reloc_cap || ro>reloc_cap-nr) a.error=-99;
@@ -1402,6 +1427,8 @@ static __global__ void k_arch_d_lower_a64(
                             if (site.capability & 0x40000u) site.target=4*(a.pos+1);
                             *next_jump=ops[i].aux;
                             next_jump=&site.next;
+                            if ((site.capability & 0x8000u) && site.key<env.num_syms)
+                                atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
                         } else {
                             *next_site = ops[i].aux;
                             A64BugSite& site = a64_bug_site(env, ops[i].aux);
@@ -1427,6 +1454,7 @@ static __global__ void k_arch_d_lower_a64(
                     }
                 }
             }
+            if (!a.error && a.pos != pass1_pos) a.error = -102;
             job.code_off=co; job.code_len=bytes;
             job.reloc_off=ro; job.reloc_count=nr;
         }

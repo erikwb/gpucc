@@ -617,29 +617,64 @@ __device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
     return a64_hfa_members(env,t,width,12,separator) ? t.size/width : 0;
 }
 
-// A nonempty integer or pointer field at any nesting depth excludes
-// homogeneous FP/vector aggregates. Do not inspect the reserved integer
-// storage used for a short vector, or count flexible array members.
-static __device__ __noinline__ bool a64_has_integer_member(
-    const TuEnv& env, const TypeRec& t, unsigned depth)
+// Detect unions, short/128-bit vectors, packed FP leaves, or empty-aggregate
+// members that `a64_simd_count` does not classify as HFA/HVA. Fail closed
+// rather than misclassifying an HFA/HVA as an indirect argument.
+static __device__ __noinline__ bool a64_has_unclassified_hfa_member(
+    const TuEnv& env, const TypeRec& t, unsigned depth, bool packed, bool up_to_32)
 {
-    if (!depth || !t.size) return false;
-    if (t.kind==TY_PTR || ty_is_int(t)) return true;
+    if (!depth) return true;
+    if (a64_vector(env,t)) return true;
+    if (up_to_32 && (t.kind==TY_UNION || a64_vector_d(env,t))) return true;
+    if (up_to_32 && packed && (t.kind==TY_F32 || t.kind==TY_F64 || t.kind==TY_FP16)) return true;
     if (t.kind==TY_ARRAY)
-        return t.array_len && t.base<env.max_types &&
-               a64_has_integer_member(env,env.types[t.base],depth-1);
-    if (t.kind!=TY_STRUCT || a64_simd_count(env,t)) return false;
-    for (unsigned i=0; i<t.members_count && t.members_start+i<env.max_fields; ++i) {
+        return (up_to_32 && !t.array_len) || t.base>=env.max_types ||
+               a64_has_unclassified_hfa_member(env,env.types[t.base],depth-1,packed,up_to_32);
+    if (t.kind!=TY_STRUCT && t.kind!=TY_UNION) return false;
+    if ((up_to_32 && !t.size) || t.members_start>=env.max_fields || t.members_count>env.max_fields-t.members_start)
+        return true;
+    bool sub_packed = packed || t.is_packed;
+    for (unsigned i=0; i<t.members_count; ++i) {
         const FieldRec& f = env.fields[t.members_start+i];
-        if ((!f.name_len && !f.is_anon) || f.type_id>=env.max_types) continue;
-        if (a64_has_integer_member(env,env.types[f.type_id],depth-1)) return true;
+        if (f.pad==2) continue;
+        if (f.type_id>=env.max_types) return true;
+        const TypeRec& ft = env.types[f.type_id];
+        bool f_packed = sub_packed || (t.align < ft.align);
+        if (a64_has_unclassified_hfa_member(env,ft,depth-1,f_packed,up_to_32)) return true;
     }
     return false;
 }
 
+static __device__ __noinline__ bool a64_has_f80_member(
+    const TuEnv& env, const TypeRec& t, unsigned depth)
+{
+    if (!depth || !t.size) return false;
+    if (t.kind==TY_F80) return true;
+    if (t.kind==TY_ARRAY)
+        return t.array_len && t.base<env.max_types &&
+               a64_has_f80_member(env,env.types[t.base],depth-1);
+    if (t.kind!=TY_STRUCT && t.kind!=TY_UNION) return false;
+    for (unsigned i=0; i<t.members_count && t.members_start+i<env.max_fields; ++i) {
+        const FieldRec& f = env.fields[t.members_start+i];
+        if ((!f.name_len && !f.is_anon) || f.type_id>=env.max_types) continue;
+        if (a64_has_f80_member(env,env.types[f.type_id],depth-1)) return true;
+    }
+    return false;
+}
+
+// AAPCS64 passes any composite > 16 bytes that is not an HFA/HVA indirectly
+// (by reference in x0..x7 / stack, or via x8 for return values), regardless
+// of whether its members are integers or floating-point scalars.
+// Composites > 64 bytes can never be HFAs/HVAs (max 4 elements of <= 16 bytes).
+// For 17..64 bytes, reject packed/union/vector/empty HFA/HVA shapes that
+// `a64_simd_count` does not classify.
 __device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
-    if (t.kind!=TY_STRUCT || t.size<=16 || t.align>8) return false;
-    return &t==&env.types[TID_VA_LIST] || a64_has_integer_member(env,t,12);
+    if ((t.kind!=TY_STRUCT && t.kind!=TY_UNION) || !t.is_complete || t.size<=16 || t.align>8) return false;
+    if (&t==&env.types[TID_VA_LIST]) return true;
+    if (a64_simd_count(env,t)) return false;
+    if (a64_has_f80_member(env,t,12)) return false;
+    if (t.size<=64 && a64_has_unclassified_hfa_member(env,t,12,t.is_packed,t.size<=32)) return false;
+    return true;
 }
 
 // AAPCS64 places a 128-bit integer at the next even register
@@ -674,7 +709,7 @@ __device__ inline bool a64_abi_type(const TuEnv& env, uint32_t tid) {
 // ============================================================
 __device__ __forceinline__ const char* tu_str_ptr(const TuEnv& env, const char* d_src, uint32_t off) {
     if (off & 0x80000000u) return env.synth_names + (off & 0x3FFFFFFFu);
-    if (off & 0x40000000u) return env.pch_src + (off & 0x3FFFFFFFu);
+    if ((off & 0x40000000u) && env.pch_src) return env.pch_src + (off & 0x3FFFFFFFu);
     return (env.wave_src ? env.wave_src : d_src) + off;
 }
 

@@ -310,7 +310,8 @@ struct A64Sections {
                         } else {
                             elf_write_rela_64(dst,2*j+1,12*j+4,((uint64_t)site.key<<32)|261,0);
                             // u16 cap, u8 original length, u8 replacement length.
-                            ((uint32_t*)(out+pos))[3*j+2]=(site.capability & 0xffffu) | (4u<<16);
+                            ((uint32_t*)(out+pos))[3*j+2]=(site.capability & 0xffffu) |
+                                ((uint32_t)(site.orig_len ? site.orig_len : 4u)<<16);
                         }
                         ++j;
                     }
@@ -558,6 +559,8 @@ static __global__ void k_elf_layout_tus(
     __shared__ uint32_t s_trelocs;
     __shared__ uint32_t s_drelocs;
     __shared__ uint32_t s_has_cust_exec;
+    __shared__ uint32_t s_text_align;
+    __shared__ uint8_t  s_fn_align64[256];
     __shared__ uint32_t s_any_alias;
     __shared__ uint32_t s_csec_size[MAX_CUSTOM_SECS_TU];
     __shared__ uint32_t s_csec_reloc[MAX_CUSTOM_SECS_TU];
@@ -575,6 +578,7 @@ static __global__ void k_elf_layout_tus(
         s_trelocs = 0u;
         s_drelocs = 0u;
         s_has_cust_exec = 0u;
+        s_text_align = function_alignment(env.compile_flags);
         s_any_alias = 0u;
     }
     for (uint32_t c = tid; c < nc; c += 256u) {
@@ -613,6 +617,7 @@ static __global__ void k_elf_layout_tus(
         uint32_t clen = 0u;
         uint32_t rcnt = 0u;
         uint16_t  fsec = 0u; // 0=skip, 1=std .text, >=5=custom
+        uint8_t   want_a64 = 0u;
 
         if (j < fc) {
             FuncJob& fj = d_jobs[fs_base + j];
@@ -626,6 +631,7 @@ static __global__ void k_elf_layout_tus(
                 } else {
                     clen = fj.code_len;
                     rcnt = fj.reloc_count;
+                    want_a64 = (ff & 4096u) ? 1u : 0u; // FJ_ALIGN64
                     uint16_t sec = env.syms[sym_id].section;
                     if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) {
                         fsec = sec;
@@ -636,7 +642,7 @@ static __global__ void k_elf_layout_tus(
             }
         }
 
-        int any_cust = __syncthreads_or(fsec >= SEC_FIRST_CUSTOM);
+        int any_cust = __syncthreads_or(fsec >= SEC_FIRST_CUSTOM || want_a64);
         if (!any_cust) {
             // Fast 256-thread parallel path (100% of zlib/SQLite/FFmpeg & 95%+ of Linux chunks!)
             uint32_t cur_base     = (s_text_off + func_align-1) & ~(func_align-1);
@@ -668,10 +674,11 @@ static __global__ void k_elf_layout_tus(
             if (tid == 0u) s_trelocs = trelocs_base + tot_r;
             __syncthreads();
         } else {
-            // Rare custom-exec chunk: SMEM-resident sequential scan (exact alignments, ~0.5us!)
-            s_fn_sec[tid]  = fsec;
-            s_fn_len[tid]  = clen;
-            s_fn_rcnt[tid] = rcnt;
+            // Rare custom-exec or .balign 64 chunk: SMEM-resident sequential scan (exact alignments, ~0.5us!)
+            s_fn_sec[tid]     = fsec;
+            s_fn_len[tid]     = clen;
+            s_fn_rcnt[tid]    = rcnt;
+            s_fn_align64[tid] = want_a64;
             __syncthreads();
             if (tid == 0u) {
                 uint32_t chunk_n = (fc - base < 256u) ? (fc - base) : 256u;
@@ -680,9 +687,10 @@ static __global__ void k_elf_layout_tus(
                 for (uint32_t k = 0u; k < chunk_n; k++) {
                     uint16_t sc = s_fn_sec[k];
                     if (sc == 0u) continue;
+                    uint32_t fa = (s_fn_align64[k] && func_align < 64u) ? 64u : func_align;
                     if (sc >= SEC_FIRST_CUSTOM) {
                         uint32_t cidx = (uint32_t)(sc - SEC_FIRST_CUSTOM);
-                        uint32_t al = (s_csec_align[cidx] >= func_align) ? s_csec_align[cidx] : func_align;
+                        uint32_t al = (s_csec_align[cidx] >= fa) ? s_csec_align[cidx] : fa;
                         uint32_t sz = (s_csec_size[cidx] + al - 1u) & ~(al - 1u);
                         s_fn_off[k]  = sz;
                         s_fn_roff[k] = s_csec_reloc[cidx];
@@ -692,7 +700,8 @@ static __global__ void k_elf_layout_tus(
                         s_csec_align[cidx] = al;
                         s_has_cust_exec = 1u;
                     } else {
-                        toff = (toff + func_align-1) & ~(func_align-1);
+                        if (fa > s_text_align) s_text_align = fa;
+                        toff = (toff + fa - 1u) & ~(fa - 1u);
                         s_fn_off[k]  = toff;
                         s_fn_roff[k] = trel;
                         toff += s_fn_len[k];
@@ -909,7 +918,7 @@ static __global__ void k_elf_layout_tus(
         desc.strtab_size      = strtab_sz;
         desc.text_off         = 0u;
         desc.relat_off        = 0u;
-        desc.has_cust_exec    = s_has_cust_exec;
+        desc.has_cust_exec    = (s_has_cust_exec ? 1u : 0u) | (s_text_align >= 64u ? 2u : 0u);
         d_out[tu]             = desc;
         d_tu_elf_sizes[tu]    = sz;
     }
@@ -1077,7 +1086,8 @@ static __global__ void k_elf_emit_tus(
             s_alt_rela=writer.alt_rela;
             s_alt_count=writer.alt_count;
         }
-        sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, function_alignment(env.compile_flags), 0};
+        uint64_t text_align = (eo.has_cust_exec & 2u) ? 64ULL : (uint64_t)function_alignment(env.compile_flags);
+        sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, text_align, 0};
         sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
         sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
         sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
@@ -1235,7 +1245,7 @@ static __global__ void k_elf_emit_tus(
     }
 
     // 3. Emit custom-exec functions (or ALL functions when emit_text_inline == 1 for Arch A/B!)
-    if (eo.has_cust_exec || emit_text_inline) {
+    if ((eo.has_cust_exec & 1u) || emit_text_inline) {
         uint32_t fc = td.func_count;
         uint32_t fs_base = td.func_start;
         for (uint32_t j = 0u; j < fc; j++) {

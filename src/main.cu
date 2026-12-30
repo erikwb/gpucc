@@ -1657,12 +1657,26 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     TokenStreamSoA local_ts{};
     TokenStreamSoA& ts = daemon ? daemon->ts : local_ts;
 
-    bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+    struct WaveSlice { uint32_t start, count, orig_wave; };
+    std::vector<WaveSlice> wave_slices;
+    wave_slices.reserve(num_waves);
     for (uint32_t w = 0; w < num_waves; w++) {
+        uint32_t ws = w * batch_size;
+        uint32_t wc = (ws + batch_size <= total_tus) ? batch_size : (total_tus - ws);
+        wave_slices.push_back({ws, wc, w});
+    }
+    const bool use_pch_waves = (active_pch && active_pch->num_pchs > 0);
+    const uint32_t max_safe_wave_src = use_pch_waves ? 0x3F000000u : 0x7E000000u;
+
+    bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+    uint32_t emitted_waves = 0;
+    for (size_t wi = 0; wi < wave_slices.size(); wi++) {
         auto tw_s0 = std::chrono::high_resolution_clock::now();
-        uint32_t w_start = w * batch_size;
-        uint32_t w_count = (w_start + batch_size <= total_tus) ? batch_size : (total_tus - w_start);
-        int slot = (int)(w & 1);
+        uint32_t w_start = wave_slices[wi].start;
+        uint32_t w_count = wave_slices[wi].count;
+        uint32_t orig_w  = wave_slices[wi].orig_wave;
+        uint32_t w       = emitted_waves;
+        int slot = (num_waves > 1) ? (int)(emitted_waves & 1) : 0;
 
         std::vector<TuDesc> h_tus(w_count);
         for (uint32_t i = 0; i < w_count; i++) {
@@ -1731,6 +1745,19 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                 writer_err = !write_deps(opt, vfs, dependencies, h_tus, wave_order, all_out_paths, w_start);
             break;
         }
+        if (frontend_ok && !opt.preprocess_only && !opt.data_asm && ts.src_size >= max_safe_wave_src) {
+            if (w_count > 1u) {
+                uint32_t half = w_count / 2u;
+                wave_slices[wi].count = half;
+                wave_slices.insert(wave_slices.begin() + (ptrdiff_t)(wi + 1),
+                                   {w_start + half, w_count - half, orig_w});
+                wi--; // re-run the smaller first half
+                continue;
+            }
+            fprintf(stderr, "gpucc: TU %u preprocessed source (%u bytes) exceeds safe offset limit (%u bytes)\n",
+                    w_start, ts.src_size, max_safe_wave_src);
+            frontend_ok = false;
+        }
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
         CompiledObjResult obj_out;
@@ -1795,7 +1822,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         auto tw0 = std::chrono::high_resolution_clock::now();
-        bool wave_precreated = precreator.wait_wave(w);
+        bool wave_precreated = precreator.wait_wave(orig_w);
         OutputSink sink;
         sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
         sink.archive_path = opt.emit_archive;
@@ -1805,7 +1832,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             sink.paths[i] = all_out_paths[w_start + i];
             sink.rel_names[i] = all_rel_names[w_start + i];
         }
-        bool append_ar = (w > 0);
+        bool append_ar = (emitted_waves > 0);
+        emitted_waves++;
 
         if (obj_out.async_finalize_and_write) {
             auto fn = std::move(obj_out.async_finalize_and_write);
