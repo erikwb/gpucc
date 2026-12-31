@@ -1433,10 +1433,12 @@ static __global__ void k_arch_d_lower_a64(
                             A64JumpSite& site=a64_jump_site(env,ops[i].aux);
                             if (site.pc!=UINT32_MAX) { a.error=-102; break; }
                             site.pc=4*a.pos;
-                            if (site.capability & 0x40000u) site.target=4*(a.pos+1);
+                            if (site.capability & (0x40000u | 0x80000u))
+                                site.target=site.pc+(site.orig_len ? (uint32_t)site.orig_len : 4u);
                             *next_jump=ops[i].aux;
                             next_jump=&site.next;
-                            if ((site.capability & 0x8000u) && site.key<env.num_syms)
+                            if ((site.capability & 0x8000u) && !(site.capability & 0x1c0000u) &&
+                                site.key<env.num_syms)
                                 atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
                         } else {
                             *next_site = ops[i].aux;

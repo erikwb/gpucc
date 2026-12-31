@@ -149,11 +149,11 @@ struct A64ExclusiveAsm {
 //   - cas{,a,l,al}{b,h,} %w[old], %w[new], %[v] / %x[old], %x[new], %[v]
 //   - __lse_atomic64_dec_if_positive (7-instruction CAS retry loop)
 struct A64LseAsm {
-    A64ExclusiveAsm::Operand args[4];
+    A64ExclusiveAsm::Operand args[5];
     const char* text;
     unsigned len, pos, outputs, inputs, width, subop;
     bool memory, cc, acquire, release;
-    enum Kind { Invalid, Store, LoadOp, Cas, DecIfPos } kind;
+    enum Kind { Invalid, Store, LoadOp, Cas, DecIfPos, Casp } kind;
 
     __device__ bool take(const char* s) {
         while (pos < len && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
@@ -259,6 +259,25 @@ struct A64LseAsm {
             if (pos != len || ((acquire || release) && !memory)) return false;
             kind = LoadOp;
             subop = op;
+            return true;
+        }
+
+        // casp{,al} %[old1], %[old2], %[new1], %[new2], %[v] (__lse__cmpxchg128[_mb])
+        if (outputs == 3 && inputs == 2 && constraint(0, "+&r") && constraint(1, "+&r") &&
+            constraint(2, "+Q") && constraint(3, "r") && constraint(4, "r")) {
+            if (!take("casp")) return false;
+            acquire = release = false;
+            if (pos + 1 < len && text[pos] == 'a' && text[pos + 1] == 'l') {
+                acquire = release = true; pos += 2;
+            }
+            if (pos == len || (text[pos] != ' ' && text[pos] != '\t')) return false;
+            if (!operand(0, 8) || !take(",") || !operand(1, 8) || !take(",") ||
+                !operand(3, 8) || !take(",") || !operand(4, 8) || !take(",") ||
+                !operand(2, 0)) return false;
+            while (take("\n")) {}
+            if (pos != len || (acquire && !memory)) return false;
+            kind = Casp;
+            width = 16;
             return true;
         }
 
@@ -908,5 +927,510 @@ struct A64CmpwaitAsm {
         a.a64_system(wide  | 0x4a080129u);     // eor w9/x9, w9/x9, w8/x8
         a.a64_system(wide  | 0x35000049u);     // cbnz w9/x9, 1f (+8)
         a.a64_system(0xd503205fu);             // wfe
+    }
+};
+
+// Linux arm64 __ll_sc_atomic64_dec_if_positive (arch/arm64/include/asm/atomic_ll_sc.h):
+//   prfm pstl1strm, %2; 1: ldxr %0, %2; subs %0, %0, #1; b.lt 2f;
+//   stlxr %w1, %0, %2; cbnz %w1, 1b; dmb ish; 2:
+struct A64DecIfPos64Asm {
+    A64ExclusiveAsm::Operand args[3];
+
+    __device__ __noinline__ bool parse(const char* text, unsigned len) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j == len || text[j++] != *s++) return false;
+            p = j;
+            return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+        auto mnem = [&](const char* s) {
+            unsigned st = p;
+            if (take(s) && p < len && (text[p] == ' ' || text[p] == '\t')) return true;
+            p = st; return false;
+        };
+        if (!dev_streq_cstr(args[0].constraint, args[0].size, "=&r") ||
+            !dev_streq_cstr(args[1].constraint, args[1].size, "=&r") ||
+            !dev_streq_cstr(args[2].constraint, args[2].size, "+Q")) return false;
+        if (take("//")) {
+            while (p < len && text[p] != '\n') { if (text[p] == '%') return false; ++p; }
+            if (!eol()) return false;
+        }
+        if (!mnem("prfm") || !take("pstl1strm") || !take(",") || !take("%2") || !eol() ||
+            !take("1:") || !mnem("ldxr") || (!take("%x0") && !take("%0")) || !take(",") || !take("%2") || !eol() ||
+            !mnem("subs") || (!take("%x0") && !take("%0")) || !take(",") || (!take("%x0") && !take("%0")) ||
+            !take(",") || !take("#1") || !eol() ||
+            !mnem("b.lt") || !take("2f") || !eol() ||
+            !mnem("stlxr") || !take("%w1") || !take(",") || (!take("%x0") && !take("%0")) ||
+            !take(",") || !take("%2") || !eol() ||
+            !mnem("cbnz") || !take("%w1") || !take(",") || !take("1b") || !eol() ||
+            !mnem("dmb") || !take("ish") || !eol() ||
+            !take("2:")) return false;
+        while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+        return p == len;
+    }
+
+    // x3 = &v->counter; returns x8 = result, w9 = tmp.
+    template<class Recorder>
+    __device__ void assemble(Recorder& a) const {
+        a.a64_system(0xf9800071u); // prfm pstl1strm, [x3]
+        a.a64_system(0xc85f7c68u); // 1: ldxr x8, [x3]
+        a.a64_system(0xf1000508u); // subs x8, x8, #1
+        a.a64_system(0x5400008bu); // b.lt 2f (+16)
+        a.a64_system(0xc809fc68u); // stlxr w9, x8, [x3]
+        a.a64_system(0x35ffff89u); // cbnz w9, 1b (-16)
+        a.a64_system(0xd5033bbfu); // dmb ish
+    }
+};
+
+// Linux arm64 __ll_sc__cmpxchg128[_mb] (arch/arm64/include/asm/atomic_ll_sc.h):
+//   prfm pstl1strm, %[v]; 1: ldxp %[rl], %[rh], %[v]; cmp %[rl], %[ol];
+//   ccmp %[rh], %[oh], 0, eq; b.ne 2f; st[l]xp %w[tmp], %[nl], %[nh], %[v];
+//   cbnz %w[tmp], 1b; [dmb ish]; 2:
+struct A64Cmpxchg128Asm {
+    A64ExclusiveAsm::Operand args[8];
+    bool release, fence;
+
+    __device__ __noinline__ bool parse(const char* text, unsigned len, bool has_mem) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j == len || text[j++] != *s++) return false;
+            p = j;
+            return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+        auto mnem = [&](const char* s) {
+            unsigned st = p;
+            if (take(s) && p < len && (text[p] == ' ' || text[p] == '\t')) return true;
+            p = st; return false;
+        };
+        auto opnd = [&](unsigned idx, bool is_w) {
+            if (!take("%") || p == len) return false;
+            if (is_w) { if (text[p++] != 'w') return false; }
+            else if (text[p] == 'x') ++p;
+            if (p >= len || text[p] != '[') return false;
+            unsigned st = ++p;
+            while (p < len && text[p] != ']') ++p;
+            const auto& a = args[idx];
+            if (p >= len || !a.len || !dev_streq(text + st, p - st, a.name, a.len)) return false;
+            ++p;
+            return true;
+        };
+        if (!dev_streq_cstr(args[0].constraint, args[0].size, "+Q") ||
+            !dev_streq_cstr(args[1].constraint, args[1].size, "=&r") ||
+            !dev_streq_cstr(args[2].constraint, args[2].size, "=&r") ||
+            !dev_streq_cstr(args[3].constraint, args[3].size, "=&r") ||
+            !dev_streq_cstr(args[4].constraint, args[4].size, "r") ||
+            !dev_streq_cstr(args[5].constraint, args[5].size, "r") ||
+            !dev_streq_cstr(args[6].constraint, args[6].size, "r") ||
+            !dev_streq_cstr(args[7].constraint, args[7].size, "r")) return false;
+        if (take("//")) {
+            while (p < len && text[p] != '\n') { if (text[p] == '%') return false; ++p; }
+            if (!eol()) return false;
+        }
+        if (!mnem("prfm") || !take("pstl1strm") || !take(",") || !opnd(0, false) || !eol() ||
+            !take("1:") || !mnem("ldxp") || !opnd(1, false) || !take(",") || !opnd(2, false) ||
+            !take(",") || !opnd(0, false) || !eol() ||
+            !mnem("cmp") || !opnd(1, false) || !take(",") || !opnd(4, false) || !eol() ||
+            !mnem("ccmp") || !opnd(2, false) || !take(",") || !opnd(5, false) ||
+            !take(",") || !(take("#0") || take("0")) || !take(",") || !take("eq") || !eol() ||
+            !mnem("b.ne") || !take("2f") || !eol()) return false;
+        release = mnem("stlxp");
+        if (!release && !mnem("stxp")) return false;
+        if (!opnd(3, true) || !take(",") || !opnd(6, false) || !take(",") || !opnd(7, false) ||
+            !take(",") || !opnd(0, false) || !eol() ||
+            !mnem("cbnz") || !opnd(3, true) || !take(",") || !take("1b") || !eol()) return false;
+        while (eol()) {}
+        fence = mnem("dmb");
+        if (fence) {
+            if (!take("ish") || !eol()) return false;
+            while (eol()) {}
+        }
+        if (!take("2:")) return false;
+        while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+        if (p != len) return false;
+        return has_mem || (!release && !fence);
+    }
+
+    // Inputs: x3 = &v, x11 = ol, x12 = oh, x13 = nl, x14 = nh.
+    // Outputs: x8 = rl, x9 = rh, w10 = tmp.
+    template<class Recorder>
+    __device__ void assemble(Recorder& a) const {
+        a.a64_system(0xf9800071u);                      // prfm pstl1strm, [x3]
+        a.a64_system(0xc87f2468u);                      // 1: ldxp x8, x9, [x3]
+        a.a64_system(0xeb0b011fu);                      // cmp x8, x11
+        a.a64_system(0xfa4c0120u);                      // ccmp x9, x12, #0, eq
+        a.a64_system(fence ? 0x54000081u : 0x54000061u);// b.ne 2f
+        a.a64_system(release ? 0xc82ab86du : 0xc82a386du); // st[l]xp w10, x13, x14, [x3]
+        a.a64_system(0x35ffff6au);                      // cbnz w10, 1b (-20)
+        if (fence) a.a64_system(0xd5033bbfu);           // dmb ish
+    }
+};
+
+// Linux arm64 KVM nVHE hyp_spin_lock / hyp_spin_unlock (arch/arm64/kvm/hyp/include/nvhe/spinlock.h).
+struct A64HypSpinAsm {
+    enum Kind { Invalid, Lock, Unlock } kind;
+    uint32_t cap;
+    uint32_t orig_words[5];
+    uint32_t alt_words[5];
+    unsigned n_words;
+
+    __device__ __noinline__ bool parse(const char* text, unsigned len) {
+        unsigned pos = 0;
+        A64AltBlock blk = a64_split_alternative(text, len, pos);
+        if (!blk.ok || !a64_eval_u32_expr(blk.cap_s, blk.cap_n, cap) || cap >= 32768u) return false;
+
+        auto hsp = [](const char* s, unsigned n, unsigned& p) {
+            while (p < n && (s[p] == ' ' || s[p] == '\t')) ++p;
+        };
+        auto take = [&](const char* s, unsigned n, unsigned& p, const char* w) {
+            hsp(s, n, p);
+            unsigned j = p;
+            while (*w) if (j == n || s[j++] != *w++) return false;
+            p = j;
+            return true;
+        };
+        auto eol = [&](const char* s, unsigned n, unsigned& p) {
+            hsp(s, n, p);
+            if (p < n && s[p] == '\n') { ++p; return true; }
+            return false;
+        };
+        auto mnem = [&](const char* s, unsigned n, unsigned& p, const char* w) {
+            unsigned st = p;
+            if (take(s, n, p, w) && p < n && (s[p] == ' ' || s[p] == '\t')) return true;
+            p = st; return false;
+        };
+        auto skip_ws_nl = [](const char* s, unsigned n, unsigned& p) {
+            while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n')) ++p;
+        };
+
+        // Case 1: hyp_spin_unlock (nothing after ALTERNATIVE block).
+        unsigned tail = pos;
+        skip_ws_nl(text, len, tail);
+        if (tail == len) {
+            unsigned op = 0, np = 0;
+            if (!mnem(blk.old_s, blk.old_n, op, "ldrh") || !take(blk.old_s, blk.old_n, op, "%w1") ||
+                !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%0") ||
+                !eol(blk.old_s, blk.old_n, op) ||
+                !mnem(blk.old_s, blk.old_n, op, "add") || !take(blk.old_s, blk.old_n, op, "%w1") ||
+                !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%w1") ||
+                !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "#1") ||
+                !eol(blk.old_s, blk.old_n, op) ||
+                !mnem(blk.old_s, blk.old_n, op, "stlrh") || !take(blk.old_s, blk.old_n, op, "%w1") ||
+                !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%0")) return false;
+            skip_ws_nl(blk.old_s, blk.old_n, op);
+            if (op != blk.old_n) return false;
+
+            if (!take(blk.new_s, blk.new_n, np, ".arch_extension") || !take(blk.new_s, blk.new_n, np, "lse") ||
+                !eol(blk.new_s, blk.new_n, np) ||
+                !mnem(blk.new_s, blk.new_n, np, "mov") || !take(blk.new_s, blk.new_n, np, "%w1") ||
+                !take(blk.new_s, blk.new_n, np, ",") || !take(blk.new_s, blk.new_n, np, "#1") ||
+                !eol(blk.new_s, blk.new_n, np) ||
+                !mnem(blk.new_s, blk.new_n, np, "staddlh") || !take(blk.new_s, blk.new_n, np, "%w1") ||
+                !take(blk.new_s, blk.new_n, np, ",") || !take(blk.new_s, blk.new_n, np, "%0") ||
+                !eol(blk.new_s, blk.new_n, np) ||
+                !take(blk.new_s, blk.new_n, np, ".rept") || !take(blk.new_s, blk.new_n, np, "1") ||
+                !eol(blk.new_s, blk.new_n, np) || !take(blk.new_s, blk.new_n, np, "nop") ||
+                !eol(blk.new_s, blk.new_n, np) || !take(blk.new_s, blk.new_n, np, ".endr")) return false;
+            skip_ws_nl(blk.new_s, blk.new_n, np);
+            if (np != blk.new_n) return false;
+
+            kind = Unlock;
+            n_words = 3;
+            orig_words[0] = 0x79400069u; // ldrh w9, [x3]
+            orig_words[1] = 0x11000529u; // add w9, w9, #1
+            orig_words[2] = 0x489ffc69u; // stlrh w9, [x3]
+            alt_words[0]  = 0x52800029u; // mov w9, #1
+            alt_words[1]  = 0x7869007fu; // staddlh w9, [x3]
+            alt_words[2]  = 0xd503201fu; // nop
+            return true;
+        }
+
+        // Case 2: hyp_spin_lock (ALTERNATIVE ticket increment + spin-wait loop).
+        unsigned op = 0, np = 0, tp = tail;
+        if (!mnem(blk.old_s, blk.old_n, op, "prfm") || !take(blk.old_s, blk.old_n, op, "pstl1strm") ||
+            !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%3") ||
+            !eol(blk.old_s, blk.old_n, op) ||
+            !take(blk.old_s, blk.old_n, op, "1:") || !mnem(blk.old_s, blk.old_n, op, "ldaxr") ||
+            !take(blk.old_s, blk.old_n, op, "%w0") || !take(blk.old_s, blk.old_n, op, ",") ||
+            !take(blk.old_s, blk.old_n, op, "%3") || !eol(blk.old_s, blk.old_n, op) ||
+            !mnem(blk.old_s, blk.old_n, op, "add") || !take(blk.old_s, blk.old_n, op, "%w1") ||
+            !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%w0") ||
+            !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "#") ||
+            !take(blk.old_s, blk.old_n, op, "(") || !take(blk.old_s, blk.old_n, op, "1") ||
+            !take(blk.old_s, blk.old_n, op, "<<") || !take(blk.old_s, blk.old_n, op, "16") ||
+            !take(blk.old_s, blk.old_n, op, ")") || !eol(blk.old_s, blk.old_n, op) ||
+            !mnem(blk.old_s, blk.old_n, op, "stxr") || !take(blk.old_s, blk.old_n, op, "%w2") ||
+            !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%w1") ||
+            !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "%3") ||
+            !eol(blk.old_s, blk.old_n, op) ||
+            !mnem(blk.old_s, blk.old_n, op, "cbnz") || !take(blk.old_s, blk.old_n, op, "%w2") ||
+            !take(blk.old_s, blk.old_n, op, ",") || !take(blk.old_s, blk.old_n, op, "1b")) return false;
+        skip_ws_nl(blk.old_s, blk.old_n, op);
+        if (op != blk.old_n) return false;
+
+        if (!take(blk.new_s, blk.new_n, np, ".arch_extension") || !take(blk.new_s, blk.new_n, np, "lse") ||
+            !eol(blk.new_s, blk.new_n, np) ||
+            !mnem(blk.new_s, blk.new_n, np, "mov") || !take(blk.new_s, blk.new_n, np, "%w2") ||
+            !take(blk.new_s, blk.new_n, np, ",") || !take(blk.new_s, blk.new_n, np, "#") ||
+            !take(blk.new_s, blk.new_n, np, "(") || !take(blk.new_s, blk.new_n, np, "1") ||
+            !take(blk.new_s, blk.new_n, np, "<<") || !take(blk.new_s, blk.new_n, np, "16") ||
+            !take(blk.new_s, blk.new_n, np, ")") || !eol(blk.new_s, blk.new_n, np) ||
+            !mnem(blk.new_s, blk.new_n, np, "ldadda") || !take(blk.new_s, blk.new_n, np, "%w2") ||
+            !take(blk.new_s, blk.new_n, np, ",") || !take(blk.new_s, blk.new_n, np, "%w0") ||
+            !take(blk.new_s, blk.new_n, np, ",") || !take(blk.new_s, blk.new_n, np, "%3") ||
+            !eol(blk.new_s, blk.new_n, np) ||
+            !take(blk.new_s, blk.new_n, np, ".rept") || !take(blk.new_s, blk.new_n, np, "3") ||
+            !eol(blk.new_s, blk.new_n, np) || !take(blk.new_s, blk.new_n, np, "nop") ||
+            !eol(blk.new_s, blk.new_n, np) || !take(blk.new_s, blk.new_n, np, ".endr")) return false;
+        skip_ws_nl(blk.new_s, blk.new_n, np);
+        if (np != blk.new_n) return false;
+
+        if (!mnem(text, len, tp, "eor") || !take(text, len, tp, "%w1") || !take(text, len, tp, ",") ||
+            !take(text, len, tp, "%w0") || !take(text, len, tp, ",") || !take(text, len, tp, "%w0") ||
+            !take(text, len, tp, ",") || !take(text, len, tp, "ror") || !take(text, len, tp, "#16") ||
+            !eol(text, len, tp) ||
+            !mnem(text, len, tp, "cbz") || !take(text, len, tp, "%w1") || !take(text, len, tp, ",") ||
+            !take(text, len, tp, "3f") || !eol(text, len, tp) ||
+            !take(text, len, tp, "sevl") || !eol(text, len, tp) ||
+            !take(text, len, tp, "2:") || !take(text, len, tp, "wfe") || !eol(text, len, tp) ||
+            !mnem(text, len, tp, "ldaxrh") || !take(text, len, tp, "%w2") || !take(text, len, tp, ",") ||
+            !take(text, len, tp, "%4") || !eol(text, len, tp) ||
+            !mnem(text, len, tp, "eor") || !take(text, len, tp, "%w1") || !take(text, len, tp, ",") ||
+            !take(text, len, tp, "%w2") || !take(text, len, tp, ",") || !take(text, len, tp, "%w0") ||
+            !take(text, len, tp, ",") || !take(text, len, tp, "lsr") || !take(text, len, tp, "#16") ||
+            !eol(text, len, tp) ||
+            !mnem(text, len, tp, "cbnz") || !take(text, len, tp, "%w1") || !take(text, len, tp, ",") ||
+            !take(text, len, tp, "2b") || !eol(text, len, tp) ||
+            !take(text, len, tp, "3:")) return false;
+        skip_ws_nl(text, len, tp);
+        if (tp != len) return false;
+
+        kind = Lock;
+        n_words = 5;
+        orig_words[0] = 0xf9800071u; // prfm pstl1strm, [x3]
+        orig_words[1] = 0x885ffc68u; // 1: ldaxr w8, [x3]
+        orig_words[2] = 0x11404109u; // add w9, w8, #(1 << 16)
+        orig_words[3] = 0x880a7c69u; // stxr w10, w9, [x3]
+        orig_words[4] = 0x35ffffaau; // cbnz w10, 1b
+        alt_words[0]  = 0x52a0002au; // mov w10, #(1 << 16)
+        alt_words[1]  = 0xb8aa0068u; // ldadda w10, w8, [x3]
+        alt_words[2]  = 0xd503201fu; // nop
+        alt_words[3]  = 0xd503201fu; // nop
+        alt_words[4]  = 0xd503201fu; // nop
+        return true;
+    }
+};
+
+// Linux arm64 futex LL/SC and FEAT_LSUI templates (arch/arm64/include/asm/futex.h):
+//   - __lsui_futex_atomic_{add,or,andnot,set} (ldtaddal/ldtsetal/ldtclral/swptal)
+//   - __lsui_cmpxchg64 (casalt)
+//   - __llsc_futex_atomic_{add,or,and,eor,set}
+//   - __llsc_futex_cmpxchg
+struct A64FutexAsm {
+    enum Kind { Invalid, LsuiOp, LsuiCas64, LlscOp, LlscCmpxchg, LsuiSwapDesc, LlscSwapDesc } kind;
+    uint32_t insn_word; // LSUI insn or LLSC alu insn
+    uint16_t ex_type1, ex_type2;
+    A64ExclusiveAsm::Operand args[8];
+    unsigned outputs, inputs;
+
+    __device__ __noinline__ bool parse(const char* text, unsigned len) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j == len || text[j++] != *s++) return false;
+            p = j;
+            return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+        auto mnem = [&](const char* s) {
+            unsigned st = p;
+            if (take(s) && p < len && (text[p] == ' ' || text[p] == '\t')) return true;
+            p = st; return false;
+        };
+        auto arg_c = [&](unsigned idx, const char* s) {
+            return dev_streq_cstr(args[idx].constraint, args[idx].size, s);
+        };
+        auto arg_n = [&](unsigned idx, const char* s) {
+            return args[idx].len && dev_streq_cstr(args[idx].name, args[idx].len, s);
+        };
+        if (take("//")) {
+            while (p < len && text[p] != '\n') { if (text[p] == '%') return false; ++p; }
+            if (!eol()) return false;
+        }
+
+        // Case A/B: FEAT_LSUI / LSE with uaccess extable (`.arch_extension lsui|lse\n`)
+        if (take(".arch_extension")) {
+            bool is_lsui = take("lsui");
+            bool is_lse  = !is_lsui && take("lse");
+            if ((!is_lsui && !is_lse) || !eol() || !take("1:")) return false;
+            // __lsui_swap_desc (cast) / __lse_swap_desc (cas) in arch/arm64/kvm/at.c
+            if (outputs == 3 && inputs == 1 &&
+                arg_c(0, "+r") && arg_n(0, "old") &&
+                arg_c(1, "+Q") && arg_n(1, "addr") &&
+                arg_c(2, "+r") && arg_n(2, "ret") &&
+                arg_c(3, "r")  && arg_n(3, "new")) {
+                if (is_lsui) {
+                    if (!mnem("cast")) return false;
+                    insn_word = 0xc98a7c6bu; // cast x10, x11, [x3]
+                } else {
+                    if (!mnem("cas")) return false;
+                    insn_word = 0xc8aa7c6bu; // cas x10, x11, [x3]
+                }
+                if (!take("%[old]") || !take(",") || !take("%[new]") || !take(",") ||
+                    !take("%[addr]") || !eol() || !take("2:") || !eol() ||
+                    !a64_consume_uaccess_err_extable(text, len, p, "1b", "2b", "%w[ret]", ex_type1))
+                    return false;
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+                if (p != len) return false;
+                kind = LsuiSwapDesc;
+                return true;
+            }
+            if (!is_lsui) return false;
+            if (outputs == 3 && inputs == 1 &&
+                arg_c(0, "+r") && arg_n(0, "ret") &&
+                arg_c(1, "+Q") && arg_n(1, "uaddr") &&
+                arg_c(2, "=r") && arg_n(2, "oldval") &&
+                arg_c(3, "r")  && arg_n(3, "oparg")) {
+                if (mnem("ldtaddal")) insn_word = 0x19ea046bu;
+                else if (mnem("ldtsetal")) insn_word = 0x19ea346bu;
+                else if (mnem("ldtclral")) insn_word = 0x19ea146bu;
+                else if (mnem("swptal"))   insn_word = 0x19ea846bu;
+                else return false;
+                if (!take("%w[oparg]") || !take(",") || !take("%w[oldval]") || !take(",") ||
+                    !take("%[uaddr]") || !eol() || !take("2:") || !eol() ||
+                    !a64_consume_uaccess_err_extable(text, len, p, "1b", "2b", "%w[ret]", ex_type1))
+                    return false;
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+                if (p != len) return false;
+                kind = LsuiOp;
+                return true;
+            }
+            if (outputs == 3 && inputs == 1 &&
+                arg_c(0, "+r") && arg_n(0, "ret") &&
+                arg_c(1, "+Q") && arg_n(1, "uaddr") &&
+                arg_c(2, "+r") && arg_n(2, "oldval") &&
+                arg_c(3, "r")  && arg_n(3, "newval")) {
+                if (!mnem("casalt") || !take("%[oldval]") || !take(",") || !take("%[newval]") ||
+                    !take(",") || !take("%[uaddr]") || !eol() || !take("2:") || !eol() ||
+                    !a64_consume_uaccess_err_extable(text, len, p, "1b", "2b", "%w[ret]", ex_type1))
+                    return false;
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+                if (p != len) return false;
+                insn_word = 0xc9cafc6bu; // casalt x10, x11, [x3]
+                kind = LsuiCas64;
+                return true;
+            }
+            return false;
+        }
+
+        // Case C: LLSC_FUTEX_ATOMIC_OP
+        if (outputs == 5 && inputs == 2 &&
+            arg_c(0, "=&r") && arg_n(0, "ret") &&
+            arg_c(1, "=&r") && arg_n(1, "oldval") &&
+            arg_c(2, "+Q")  && arg_n(2, "uaddr") &&
+            arg_c(3, "=&r") && arg_n(3, "newval") &&
+            arg_c(4, "+r")  && arg_n(4, "loops") &&
+            arg_c(5, "r")   && arg_n(5, "oparg") &&
+            (arg_c(6, "Ir") || arg_c(6, "r")) && arg_n(6, "err")) {
+            if (!mnem("prfm") || !take("pstl1strm") || !take(",") || !take("%[uaddr]") || !eol() ||
+                !take("1:") || !mnem("ldxr") || !take("%w[oldval]") || !take(",") ||
+                !take("%[uaddr]") || !eol()) return false;
+            if (mnem("mov")) {
+                if (!take("%w[newval]") || !take(",") || !take("%w[oparg]") || !eol()) return false;
+                insn_word = 0x2a0403e9u; // mov w9, w4
+            } else {
+                if (mnem("add"))      insn_word = 0x0b040149u; // add w9, w10, w4
+                else if (mnem("orr")) insn_word = 0x2a040149u; // orr w9, w10, w4
+                else if (mnem("and")) insn_word = 0x0a040149u; // and w9, w10, w4
+                else if (mnem("eor")) insn_word = 0x4a040149u; // eor w9, w10, w4
+                else return false;
+                if (!take("%w[newval]") || !take(",") || !take("%w[oldval]") || !take(",") ||
+                    !take("%w[oparg]") || !eol()) return false;
+            }
+            if (!take("2:") || !mnem("stlxr") || !take("%w[ret]") || !take(",") ||
+                !take("%w[newval]") || !take(",") || !take("%[uaddr]") || !eol() ||
+                !mnem("cbz") || !take("%w[ret]") || !take(",") || !take("3f") || !eol() ||
+                !mnem("sub") || !take("%w[loops]") || !take(",") || !take("%w[loops]") ||
+                !take(",") || !take("%w[ret]") || !eol() ||
+                !mnem("cbnz") || !take("%w[loops]") || !take(",") || !take("1b") || !eol() ||
+                !mnem("mov") || !take("%w[ret]") || !take(",") || !take("%w[err]") || !eol() ||
+                !take("3:") || !eol() || !mnem("dmb") || !take("ish") || !eol() ||
+                !a64_consume_uaccess_err_extable(text, len, p, "1b", "3b", "%w[ret]", ex_type1) ||
+                !a64_consume_uaccess_err_extable(text, len, p, "2b", "3b", "%w[ret]", ex_type2))
+                return false;
+            while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+            if (p != len) return false;
+            kind = LlscOp;
+            return true;
+        }
+
+        // Case E: __llsc_swap_desc in arch/arm64/kvm/at.c
+        if (outputs == 3 && inputs == 2 &&
+            arg_c(0, "+r")  && arg_n(0, "ret") &&
+            arg_c(1, "+Q")  && arg_n(1, "addr") &&
+            arg_c(2, "=&r") && arg_n(2, "tmp") &&
+            arg_c(3, "r")   && arg_n(3, "old") &&
+            arg_c(4, "r")   && arg_n(4, "new")) {
+            if (!mnem("prfm") || !take("pstl1strm") || !take(",") || !take("%[addr]") || !eol() ||
+                !take("1:") || !mnem("ldxr") || !take("%[tmp]") || !take(",") ||
+                !take("%[addr]") || !eol() ||
+                !mnem("sub") || !take("%[tmp]") || !take(",") || !take("%[tmp]") ||
+                !take(",") || !take("%[old]") || !eol() ||
+                !mnem("cbnz") || !take("%[tmp]") || !take(",") || !take("3f") || !eol() ||
+                !take("2:") || !mnem("stlxr") || !take("%w[ret]") || !take(",") ||
+                !take("%[new]") || !take(",") || !take("%[addr]") || !eol() ||
+                !take("3:") || !eol() ||
+                !a64_consume_uaccess_err_extable(text, len, p, "1b", "3b", "%w[ret]", ex_type1) ||
+                !a64_consume_uaccess_err_extable(text, len, p, "2b", "3b", "%w[ret]", ex_type2))
+                return false;
+            while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+            if (p != len) return false;
+            kind = LlscSwapDesc;
+            return true;
+        }
+
+        // Case D: __llsc_futex_cmpxchg
+        if (outputs == 5 && inputs == 3 &&
+            arg_c(0, "+r")  && arg_n(0, "ret") &&
+            arg_c(1, "=&r") && arg_n(1, "curval") &&
+            arg_c(2, "+Q")  && arg_n(2, "uaddr") &&
+            arg_c(3, "=&r") && arg_n(3, "tmp") &&
+            arg_c(4, "+r")  && arg_n(4, "loops") &&
+            arg_c(5, "r")   && arg_n(5, "oldval") &&
+            arg_c(6, "r")   && arg_n(6, "newval") &&
+            (arg_c(7, "Ir") || arg_c(7, "r")) && arg_n(7, "err")) {
+            if (!mnem("prfm") || !take("pstl1strm") || !take(",") || !take("%[uaddr]") || !eol() ||
+                !take("1:") || !mnem("ldxr") || !take("%w[curval]") || !take(",") ||
+                !take("%[uaddr]") || !eol() ||
+                !mnem("eor") || !take("%w[tmp]") || !take(",") || !take("%w[curval]") ||
+                !take(",") || !take("%w[oldval]") || !eol() ||
+                !mnem("cbnz") || !take("%w[tmp]") || !take(",") || !take("4f") || !eol() ||
+                !take("2:") || !mnem("stlxr") || !take("%w[tmp]") || !take(",") ||
+                !take("%w[newval]") || !take(",") || !take("%[uaddr]") || !eol() ||
+                !mnem("cbz") || !take("%w[tmp]") || !take(",") || !take("3f") || !eol() ||
+                !mnem("sub") || !take("%w[loops]") || !take(",") || !take("%w[loops]") ||
+                !take(",") || !take("%w[tmp]") || !eol() ||
+                !mnem("cbnz") || !take("%w[loops]") || !take(",") || !take("1b") || !eol() ||
+                !mnem("mov") || !take("%w[ret]") || !take(",") || !take("%w[err]") || !eol() ||
+                !take("3:") || !eol() || !mnem("dmb") || !take("ish") || !eol() ||
+                !take("4:") || !eol() ||
+                !a64_consume_uaccess_err_extable(text, len, p, "1b", "4b", "%w[ret]", ex_type1) ||
+                !a64_consume_uaccess_err_extable(text, len, p, "2b", "4b", "%w[ret]", ex_type2))
+                return false;
+            while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+            if (p != len) return false;
+            kind = LlscCmpxchg;
+            return true;
+        }
+        return false;
     }
 };

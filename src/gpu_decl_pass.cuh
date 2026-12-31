@@ -341,6 +341,28 @@ struct LocalTypedefTable {
     }
 };
 
+// Return true iff `{ ... }` (at `lb..rb`) contains only `_Static_assert(...);`
+// and empty `;` statements (no data fields), so `sizeof(struct { ... }) == 0`.
+// Matches Linux 7.x `BUILD_BUG_ON_ZERO(e)` in O(1) via `d_match`.
+__device__ inline bool is_static_assert_only_struct_dev(
+    const uint8_t* kinds, const uint32_t* d_match, uint32_t lb, uint32_t rb)
+{
+    if (!d_match || rb <= lb + 4u) return false;
+    uint32_t q = lb + 1u;
+    bool saw_sa = false;
+    while (q < rb) {
+        uint8_t k = __ldg(kinds + q);
+        if (k == TK_SEMI) { ++q; continue; }
+        if (k != TK_STATIC_ASSERT || q + 2u >= rb || __ldg(kinds + q + 1u) != TK_LPAREN) return false;
+        uint32_t rp = __ldg(d_match + q + 1u);
+        if (rp == UINT32_MAX || rp >= rb) return false;
+        saw_sa = true;
+        q = rp + 1u;
+        if (q < rb && __ldg(kinds + q) == TK_SEMI) ++q;
+    }
+    return saw_sa;
+}
+
 // Forward declarations for mutual recursion (bounded depth)
 static __device__ __noinline__ uint32_t parse_type_specifiers(
     TokCursor& cur, TuEnv& env, uint16_t& out_flags, uint16_t& out_align, int depth,
@@ -379,6 +401,47 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
     uint64_t h = 14695981039346656037ULL;
     while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
     return h;
+}
+
+// Compile-time evaluator for `__builtin_strcmp("lit1", "lit2")` (used by Linux
+// kernel/sched/fair.c vruntime_cmp macros). Handles optional wrapping parens and
+// adjacent narrow string literal concatenation; rejects wide strings or non-literals.
+static __device__ __noinline__ bool try_parse_builtin_strcmp_dev(TokCursor& cur, int64_t& out_cmp) {
+    uint32_t save_pos = cur.pos;
+    if (cur.pos + 5u > cur.end || cur.kind() != TK_IDENT ||
+        cur.tok_len() != 16u || cur.tok_val() != decl_fnv1a_cstr("__builtin_strcmp") ||
+        !dev_streq_cstr(cur.tok_str(), 16u, "__builtin_strcmp") ||
+        cur.kind(1) != TK_LPAREN) {
+        return false;
+    }
+    cur.pos += 2u;
+    auto parse_str_arg = [&](uint8_t* buf, uint32_t cap) -> bool {
+        int np = 0;
+        while (cur.pos < cur.end && cur.kind() == TK_LPAREN) { cur.pos++; np++; }
+        if (cur.pos >= cur.end || cur.kind() != TK_STR) return false;
+        for (uint32_t q = cur.pos; q < cur.end && cur.kinds[q] == TK_STR; ++q) {
+            if (cur.ts->d_flags[q] & TF_WIDE) return false;
+        }
+        uint32_t n = decode_literal(cur, 1u, buf, cap);
+        if (n == 0u || n > cap) return false;
+        while (np-- > 0) {
+            if (!cur.match(TK_RPAREN)) return false;
+        }
+        return true;
+    };
+    uint8_t b1[256], b2[256];
+    if (!parse_str_arg(b1, (uint32_t)sizeof(b1)) ||
+        !cur.match(TK_COMMA) ||
+        !parse_str_arg(b2, (uint32_t)sizeof(b2)) ||
+        !cur.match(TK_RPAREN)) {
+        cur.pos = save_pos;
+        return false;
+    }
+    for (uint32_t i = 0u; ; ++i) {
+        uint8_t c1 = b1[i], c2 = b2[i];
+        if (c1 != c2) { out_cmp = (c1 < c2) ? -1LL : 1LL; return true; }
+        if (c1 == 0u) { out_cmp = 0LL; return true; }
+    }
 }
 
 __device__ __forceinline__ bool is_noreturn_attr(uint64_t h) {
@@ -634,16 +697,21 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
     }
     // Handle top-level ternary `cond ? e1 : e2` (e.g. `COMPAT_FLAGS(msg)` in Linux `net/socket.c` `__put_user`!)
     {
+        const uint32_t* dm = tc.ts->d_match;
         int pd = 0, bd = 0, bkd = 0;
         uint32_t q_pos = UINT32_MAX, c_pos = UINT32_MAX;
         int q_nest = 0;
         for (uint32_t p = tc.pos; p < end_p; p++) {
             uint8_t k = __ldg(tc.kinds + p);
-            if (k == TK_LPAREN) pd++;
+            if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
+                if (dm) {
+                    uint32_t m = __ldg(dm + p);
+                    if (m != UINT32_MAX && m < end_p) { p = m; continue; }
+                }
+                if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else bkd++;
+            }
             else if (k == TK_RPAREN) { if (pd > 0) pd--; }
-            else if (k == TK_LBRACE) bd++;
             else if (k == TK_RBRACE) { if (bd > 0) bd--; }
-            else if (k == TK_LBRACK) bkd++;
             else if (k == TK_RBRACK) { if (bkd > 0) bkd--; }
             else if (pd == 0 && bd == 0 && bkd == 0) {
                 if (k == TK_QUEST) {
@@ -684,15 +752,18 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
         if (tc.kind() == TK_BUILTIN_CHOOSE_EXPR) {
             tc.pos++;
             if (tc.match(TK_LPAREN)) {
+                const uint32_t* dm = tc.ts->d_match;
                 int64_t cond = eval_const_expr_lt(tc, env, ltabs, depth + 1);
                 tc.match(TK_COMMA);
                 uint32_t e1_s = tc.pos;
                 int pd = 0, bd = 0;
                 while (tc.pos < end_p) {
                     uint8_t k = tc.kind();
-                    if (k == TK_LPAREN) pd++;
+                    if (k == TK_LPAREN || k == TK_LBRACE) {
+                        if (dm) { uint32_t m = __ldg(dm + tc.pos); if (m != UINT32_MAX && m < end_p) { tc.pos = m + 1; continue; } }
+                        if (k == TK_LPAREN) pd++; else bd++;
+                    }
                     else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
-                    else if (k == TK_LBRACE) bd++;
                     else if (k == TK_RBRACE) { if (bd > 0) bd--; }
                     else if (k == TK_COMMA && pd == 0 && bd == 0) break;
                     tc.pos++;
@@ -703,9 +774,11 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                 pd = 0; bd = 0;
                 while (tc.pos < end_p) {
                     uint8_t k = tc.kind();
-                    if (k == TK_LPAREN) pd++;
+                    if (k == TK_LPAREN || k == TK_LBRACE) {
+                        if (dm) { uint32_t m = __ldg(dm + tc.pos); if (m != UINT32_MAX && m < end_p) { tc.pos = m + 1; continue; } }
+                        if (k == TK_LPAREN) pd++; else bd++;
+                    }
                     else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
-                    else if (k == TK_LBRACE) bd++;
                     else if (k == TK_RBRACE) { if (bd > 0) bd--; }
                     tc.pos++;
                 }
@@ -722,13 +795,16 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             // C11 `_Generic(ctrl, T1: e1, ..., default: ed)` -> resolve type of matching branch (e.g. `__unqual_scalar_typeof(*ptep)`!)
             tc.pos++;
             if (tc.match(TK_LPAREN)) {
+                const uint32_t* dm = tc.ts->d_match;
                 uint32_t ctrl_s = tc.pos;
                 int pd = 0, bd = 0;
                 while (tc.pos < end_p) {
                     uint8_t k = tc.kind();
-                    if (k == TK_LPAREN) pd++;
+                    if (k == TK_LPAREN || k == TK_LBRACE) {
+                        if (dm) { uint32_t m = __ldg(dm + tc.pos); if (m != UINT32_MAX && m < end_p) { tc.pos = m + 1; continue; } }
+                        if (k == TK_LPAREN) pd++; else bd++;
+                    }
                     else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
-                    else if (k == TK_LBRACE) bd++;
                     else if (k == TK_RBRACE) { if (bd > 0) bd--; }
                     else if (k == TK_COMMA && pd == 0 && bd == 0) break;
                     tc.pos++;
@@ -749,9 +825,11 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                     pd = 0; bd = 0;
                     while (tc.pos < end_p) {
                         uint8_t k = tc.kind();
-                        if (k == TK_LPAREN) pd++;
+                        if (k == TK_LPAREN || k == TK_LBRACE) {
+                            if (dm) { uint32_t m = __ldg(dm + tc.pos); if (m != UINT32_MAX && m < end_p) { tc.pos = m + 1; continue; } }
+                            if (k == TK_LPAREN) pd++; else bd++;
+                        }
                         else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
-                        else if (k == TK_LBRACE) bd++;
                         else if (k == TK_RBRACE) { if (bd > 0) bd--; }
                         else if (k == TK_COMMA && pd == 0 && bd == 0) break;
                         tc.pos++;
@@ -1117,7 +1195,7 @@ struct ConstEval {
     }
 
     __device__ __noinline__ bool check_const_p_range(uint32_t arg_s, uint32_t arg_e, int cdep, int64_t* out_val = nullptr) {
-        if (cdep > 48 || arg_s >= arg_e || arg_e - arg_s > 16384) return false;
+        if (cdep > 48 || arg_s >= arg_e || arg_e - arg_s > 131072) return false;
         while (arg_s + 1 < arg_e && cur.kinds[arg_s] == TK_LPAREN && cur.kinds[arg_e - 1] == TK_RPAREN) {
             int d = 0; bool enc = true;
             for (uint32_t p = arg_s; p < arg_e - 1; p++) {
@@ -1249,6 +1327,13 @@ struct ConstEval {
                 }
                 if (p + 1 < arg_e && cur.kinds[p + 1] == TK_LPAREN) {
                     uint64_t bh = cur.vals[p];
+                    if (bh == decl_fnv1a_cstr("__builtin_strcmp") && cur.lens[p] == 16u &&
+                        dev_streq_cstr(cur.src + cur.offs[p], 16u, "__builtin_strcmp")) {
+                        TokCursor sc{cur.ts, p, arg_e, cur.dscr};
+                        int64_t dummy = 0;
+                        if (try_parse_builtin_strcmp_dev(sc, dummy)) { p = sc.pos - 1; continue; }
+                        return false;
+                    }
                     if (bh == decl_fnv1a_cstr("__builtin_bswap16") ||
                         bh == decl_fnv1a_cstr("__builtin_bswap32") ||
                         bh == decl_fnv1a_cstr("__builtin_bswap64") ||
@@ -1321,6 +1406,19 @@ struct ConstEval {
             return (int64_t)dv;
         }
         if (k == TK_IDENT) {
+            if (cur.tok_len() == 16u && cur.tok_val() == decl_fnv1a_cstr("__builtin_strcmp") &&
+                cur.kind(1) == TK_LPAREN && dev_streq_cstr(cur.tok_str(), 16u, "__builtin_strcmp")) {
+                int64_t cmp_v = 0;
+                if (try_parse_builtin_strcmp_dev(cur, cmp_v)) {
+                    last_ct = 0;
+                    return cmp_v;
+                }
+                cur.pos++;
+                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                failed = true;
+                last_ct = 0;
+                return 0;
+            }
             int32_t li = local_at(cur.pos);
             if (li >= 0) {
                 cur.pos++;
@@ -1380,13 +1478,21 @@ struct ConstEval {
                 uint32_t save = cur.pos;
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                 uint32_t end_p = (cur.pos > save) ? (cur.pos - 1) : save;
-                // O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)` == `sizeof(struct { int : (-!!(e)); })` == 0!
-                if (!is_al && save + 7 < end_p &&
+                // O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)`:
+                //   6.x: `sizeof(struct { int : (-!!(e)); })` == 0
+                //   7.x: `sizeof(struct { _Static_assert(!(e), ...); })` == 0
+                if (!is_al && save + 5 < end_p &&
                     cur.kinds[save + 1] == TK_STRUCT && cur.kinds[save + 2] == TK_LBRACE &&
-                    cur.kinds[save + 3] == TK_INT_KW && cur.kinds[save + 4] == TK_COLON &&
-                    cur.kinds[save + 5] == TK_LPAREN && cur.kinds[save + 6] == TK_MINUS &&
                     cur.kinds[end_p - 1] == TK_RBRACE) {
-                    return 0;
+                    if (save + 7 < end_p &&
+                        cur.kinds[save + 3] == TK_INT_KW && cur.kinds[save + 4] == TK_COLON &&
+                        cur.kinds[save + 5] == TK_LPAREN && cur.kinds[save + 6] == TK_MINUS) {
+                        return 0;
+                    }
+                    if (cur.kinds[save + 3] == TK_STATIC_ASSERT &&
+                        is_static_assert_only_struct_dev(cur.kinds, cur.ts->d_match, save + 2, end_p - 1)) {
+                        return 0;
+                    }
                 }
                 TokCursor tc{cur.ts, save + 1, end_p, cur.dscr};
                 uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
@@ -1776,7 +1882,7 @@ struct ConstEval {
         int64_t  vals_loc[64];
         uint8_t  ops_loc[64];
         uint8_t  vct_loc[64];
-        bool     use_smem = allow_smem && env.single_threaded && (env.hot_cache != nullptr);
+        bool     use_smem = allow_smem && depth == 0 && env.single_threaded && (env.hot_cache != nullptr);
         int64_t* vals = use_smem ? env.hot_cache->ce_vals : vals_loc;
         uint8_t* ops  = use_smem ? env.hot_cache->ce_ops  : ops_loc;
         uint8_t* vct  = use_smem ? env.hot_cache->ce_vct  : vct_loc;
@@ -1802,7 +1908,82 @@ struct ConstEval {
             if (vsp < 2) return false;
             int64_t rhs = vals[--vsp];
             uint8_t rct = vct[vsp];
+            if ((o == 3 || o == 4) && rhs == 0) return false;
             ce_apply_binary(o, vals[vsp - 1], vct[vsp - 1], rhs, rct);
+            return true;
+        };
+
+        // Zero-recursion parser for `[typeof(] <prim-int-or-global-int-typedef> [)]`
+        // so Linux 7.4 GENMASK / type_max (`typeof(unsigned long)`, `sizeof(typeof(unsigned long))`)
+        // evaluates entirely inside this iterative loop without recursive parse_type_name calls.
+        const uint32_t* dm_full = cur.ts->d_match;
+        auto parse_fast_int_type = [&](uint32_t ts, uint32_t te, uint8_t& out_cop, uint8_t& out_sz) -> bool {
+            if (ts >= te) return false;
+            if (ts + 3u <= te && __ldg(kinds + ts) == TK_TYPEOF &&
+                __ldg(kinds + ts + 1u) == TK_LPAREN && __ldg(kinds + te - 1u) == TK_RPAREN) {
+                bool closes = false;
+                if (dm_full) {
+                    closes = (__ldg(dm_full + ts + 1u) == te - 1u);
+                } else {
+                    int pd = 1;
+                    uint32_t q = ts + 2u;
+                    while (q < te && pd > 0) {
+                        uint8_t qk = __ldg(kinds + q);
+                        if (qk == TK_LPAREN) pd++;
+                        else if (qk == TK_RPAREN) pd--;
+                        q++;
+                    }
+                    closes = (pd == 0 && q == te);
+                }
+                if (!closes) return false;
+                ts += 2u;
+                te -= 1u;
+                if (ts >= te) return false;
+            }
+            if (ts + 1u == te && __ldg(kinds + ts) == TK_IDENT) {
+                if (local_at(ts) >= 0) return false;
+                uint64_t th = __ldg(tvals + ts);
+                const char* tn = cur.src + __ldg(cur.offs + ts);
+                uint32_t tl = __ldg(cur.lens + ts);
+                if (ltabs && ltabs->find(cur.src, th, tn, tl) >= 0) return false;
+                uint32_t td_tid = 0;
+                if (!tu_lookup_typedef_tid(env, cur.src, th, tn, tl, td_tid)) return false;
+                const TypeRec& ct = env.types[td_tid];
+                if (ct.kind < TY_BOOL || ct.kind > TY_U64) return false;
+                out_cop = (ct.kind == TY_BOOL) ? 34 :
+                          (ct.kind == TY_I8)   ? 35 :
+                          (ct.kind == TY_U8)   ? 36 :
+                          (ct.kind == TY_I16)  ? 37 :
+                          (ct.kind == TY_U16)  ? 38 :
+                          (ct.kind == TY_I32)  ? 39 :
+                          (ct.kind == TY_U32)  ? 40 :
+                          (ct.kind == TY_U64)  ? 42 : 41;
+                out_sz = (uint8_t)ct.size;
+                return true;
+            }
+            bool is_u = false, is_sig = false, is_b = false, is_c = false, is_s = false, is_i = false;
+            int n_long = 0;
+            for (uint32_t q = ts; q < te; ++q) {
+                uint8_t ck = __ldg(kinds + q);
+                if (ck == TK_UNSIGNED) is_u = true;
+                else if (ck == TK_SIGNED) is_sig = true;
+                else if (ck == TK_INT_KW) is_i = true;
+                else if (ck == TK_CONST || ck == TK_VOLATILE) {}
+                else if (ck == TK_BOOL) is_b = true;
+                else if (ck == TK_CHAR_KW) is_c = true;
+                else if (ck == TK_SHORT) is_s = true;
+                else if (ck == TK_LONG) n_long++;
+                else return false;
+            }
+            bool any_spec = is_u || is_sig || is_i || is_b || is_c || is_s || (n_long > 0);
+            if (!any_spec || (is_u && is_sig) || n_long > 2 ||
+                ((int)is_b + (int)is_c + (int)is_s + (n_long > 0 ? 1 : 0)) > 1 ||
+                (is_b && (is_u || is_sig || is_i))) return false;
+            if (is_b) { out_cop = 34; out_sz = 1; }
+            else if (is_c) { out_cop = (is_u || (!is_sig && (env.compile_flags & CF_UNSIGNED_CHAR))) ? 36 : 35; out_sz = 1; }
+            else if (is_s) { out_cop = is_u ? 38 : 37; out_sz = 2; }
+            else if (n_long > 0) { out_cop = is_u ? 42 : 41; out_sz = 8; }
+            else { out_cop = is_u ? 40 : 39; out_sz = 4; }
             return true;
         };
 
@@ -1876,14 +2057,51 @@ struct ConstEval {
                     cur.pos = save_pos;
                     return false;
                 }
-                if (k == TK_SIZEOF && pos + 7 < end &&
+                if (k == TK_SIZEOF && pos + 3 < end && __ldg(kinds + pos + 1) == TK_LPAREN) {
+                    // O(1) `sizeof(<prim-int|typeof(prim-int)>)` fast-path (Linux 7.4 GENMASK / BITS_PER_TYPE)
+                    uint32_t srp = UINT32_MAX;
+                    if (dm_full) {
+                        uint32_t m = __ldg(dm_full + pos + 1u);
+                        if (m != UINT32_MAX && m > pos + 2u && m < end) srp = m;
+                    } else {
+                        int pd = 1;
+                        uint32_t q = pos + 2u;
+                        while (q < end && q - pos < 16u && pd > 0) {
+                            uint8_t qk = __ldg(kinds + q);
+                            if (qk == TK_LPAREN) pd++;
+                            else if (qk == TK_RPAREN) pd--;
+                            q++;
+                        }
+                        if (pd == 0 && q > pos + 3u) srp = q - 1u;
+                    }
+                    if (srp != UINT32_MAX) {
+                        uint8_t dcop = 0, ssz = 0;
+                        if (parse_fast_int_type(pos + 2u, srp, dcop, ssz)) {
+                            if (vsp >= 62) { cur.pos = save_pos; return false; }
+                            vals[vsp] = (int64_t)ssz;
+                            vct[vsp]  = 3; // size_t
+                            vsp++;
+                            pos = srp + 1u;
+                            expect_val = false;
+                            continue;
+                        }
+                    }
+                }
+                if (k == TK_SIZEOF && pos + 6 < end &&
                     __ldg(kinds + pos + 1) == TK_LPAREN &&
-                    __ldg(kinds + pos + 2) == TK_STRUCT && __ldg(kinds + pos + 3) == TK_LBRACE &&
-                    __ldg(kinds + pos + 4) == TK_INT_KW && __ldg(kinds + pos + 5) == TK_COLON &&
-                    __ldg(kinds + pos + 6) == TK_LPAREN && __ldg(kinds + pos + 7) == TK_MINUS) {
+                    __ldg(kinds + pos + 2) == TK_STRUCT && __ldg(kinds + pos + 3) == TK_LBRACE) {
                     // O(1) BUILD_BUG_ON_ZERO fast-path inside integer constant expressions (e.g. Linux HWEIGHT)!
+                    uint8_t k4 = __ldg(kinds + pos + 4);
+                    bool bboz_old = (pos + 7 < end && k4 == TK_INT_KW &&
+                                     __ldg(kinds + pos + 5) == TK_COLON &&
+                                     __ldg(kinds + pos + 6) == TK_LPAREN &&
+                                     __ldg(kinds + pos + 7) == TK_MINUS);
                     uint32_t rb = cur.ts->d_match ? __ldg(cur.ts->d_match + pos + 3) : UINT32_MAX;
-                    if (rb != UINT32_MAX && rb + 1 < end && __ldg(kinds + rb + 1) == TK_RPAREN) {
+                    bool bboz_sa = (!bboz_old && k4 == TK_STATIC_ASSERT && rb != UINT32_MAX &&
+                                    rb + 1 < end &&
+                                    is_static_assert_only_struct_dev(kinds, cur.ts->d_match, pos + 3, rb));
+                    if ((bboz_old || bboz_sa) && rb != UINT32_MAX && rb + 1 < end &&
+                        __ldg(kinds + rb + 1) == TK_RPAREN) {
                         if (vsp >= 62) { cur.pos = save_pos; return false; }
                         vals[vsp] = 0;
                         vct[vsp]  = 3; // size_t
@@ -1894,7 +2112,8 @@ struct ConstEval {
                     }
                 }
                 if (k == TK_LPAREN) {
-                    // O(1) exact __const_hweight64(W) recognizer -> __popcll(W) (crushes Linux core.c 188ms -> 0.3ms!)
+                    // Exact __const_hweight64(W) recognizer -> __popcll(W) (evaluates W once instead of 64x;
+                    // handles Linux 7.4 HWEIGHT(GENMASK(...)) up to 4096-token W via d_match!).
                     if (pos + 24 < end &&
                         __ldg(kinds + pos + 1) == TK_LPAREN && __ldg(kinds + pos + 2) == TK_LPAREN &&
                         __ldg(kinds + pos + 3) == TK_LPAREN && __ldg(kinds + pos + 4) == TK_LPAREN &&
@@ -1904,19 +2123,32 @@ struct ConstEval {
                         __ldg(kinds + pos + 11) == TK_BANG && __ldg(kinds + pos + 12) == TK_LPAREN &&
                         __ldg(kinds + pos + 13) == TK_LPAREN) {
                         uint32_t ws = pos + 14;
-                        uint32_t q = ws;
-                        int pd = 1;
-                        while (q < end && q - ws < 256u && pd > 0) {
-                            uint8_t qk = __ldg(kinds + q);
-                            if (qk == TK_LPAREN) pd++;
-                            else if (qk == TK_RPAREN) pd--;
-                            q++;
+                        uint32_t we = UINT32_MAX;
+                        const uint32_t* dm = cur.ts->d_match;
+                        if (dm) {
+                            uint32_t m = __ldg(dm + pos + 13);
+                            if (m != UINT32_MAX && m > ws && m < end && (m - ws) <= 4096u) we = m;
+                        } else {
+                            uint32_t q = ws;
+                            int pd = 1;
+                            while (q < end && q - ws < 4096u && pd > 0) {
+                                uint8_t qk = __ldg(kinds + q);
+                                if (qk == TK_LPAREN) pd++;
+                                else if (qk == TK_RPAREN) pd--;
+                                q++;
+                            }
+                            if (pd == 0 && q > ws + 1) we = q - 1;
                         }
-                        if (pd == 0 && q > ws + 1) {
-                            uint32_t we = q - 1;
+                        if (we != UINT32_MAX) {
                             uint32_t wlen = we - ws;
                             uint32_t hw_end = pos + 64u * wlen + 1421u;
-                            if (we + 9 < end && hw_end <= end &&
+                            bool dm_ok = !dm ||
+                                (__ldg(dm + pos) == hw_end - 1u &&
+                                 __ldg(dm + pos + 1u) == pos + 32u * wlen + 645u &&
+                                 __ldg(dm + pos + 2u) == pos + 16u * wlen + 290u &&
+                                 __ldg(dm + pos + 3u) == pos + 8u * wlen + 129u &&
+                                 __ldg(dm + pos + 32u * wlen + 647u) == hw_end - 2u);
+                            if (hw_end <= end && dm_ok &&
                                 __ldg(kinds + we + 1) == TK_AMP && __ldg(kinds + we + 2) == TK_LPAREN &&
                                 __ldg(kinds + we + 3) == TK_INT && __ldg(tvals + we + 3) == 1ULL &&
                                 __ldg(kinds + we + 4) == TK_SHL && __ldg(kinds + we + 5) == TK_INT &&
@@ -1936,29 +2168,139 @@ struct ConstEval {
                                 __ldg(kinds + hw_end - 8) == TK_RPAREN && __ldg(kinds + hw_end - 7) == TK_RPAREN &&
                                 __ldg(kinds + hw_end - 6) == TK_RPAREN && __ldg(kinds + hw_end - 5) == TK_RPAREN &&
                                 __ldg(kinds + hw_end - 4) == TK_RPAREN && __ldg(kinds + hw_end - 3) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 2) == TK_RPAREN && __ldg(kinds + hw_end - 1) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 23 - wlen) == __ldg(kinds + ws) &&
-                                __ldg(kinds + hw_end - 24) == __ldg(kinds + we - 1)) {
-                                TokCursor wc{cur.ts, ws, we, cur.dscr};
-                                ConstEval wev{wc, env, depth + 1, ltabs};
-                                int64_t wv = 0;
-                                if (!wev.try_fast_eval_int_const(wv, false)) {
-                                    wc.pos = ws;
-                                    wv = wev.eval_prec(1);
+                                __ldg(kinds + hw_end - 2) == TK_RPAREN && __ldg(kinds + hw_end - 1) == TK_RPAREN) {
+                                // Verify the exact 8x8 __const_hweight64 tree and all 64 copies of W.
+                                uint32_t c = pos;
+                                bool hw_ok = true;
+                                auto exp_k = [&](uint8_t want) -> bool {
+                                    if (c >= hw_end || __ldg(kinds + c) != want) { hw_ok = false; return false; }
+                                    c++; return true;
+                                };
+                                auto exp_i = [&](uint64_t iv) -> bool {
+                                    if (c >= hw_end || __ldg(kinds + c) != TK_INT || __ldg(tvals + c) != iv) { hw_ok = false; return false; }
+                                    c++; return true;
+                                };
+                                exp_k(TK_LPAREN); exp_k(TK_LPAREN); exp_k(TK_LPAREN);
+                                for (uint32_t g = 0; g < 8u && hw_ok; g++) {
+                                    if (g > 0u) {
+                                        if (g == 4u) { exp_k(TK_RPAREN); exp_k(TK_RPAREN); exp_k(TK_PLUS); exp_k(TK_LPAREN); exp_k(TK_LPAREN); }
+                                        else if ((g & 1u) == 0u) { exp_k(TK_RPAREN); exp_k(TK_PLUS); exp_k(TK_LPAREN); }
+                                        else { exp_k(TK_PLUS); }
+                                    }
+                                    exp_k(TK_LPAREN); exp_k(TK_LPAREN); exp_k(TK_UNSIGNED); exp_k(TK_INT_KW); exp_k(TK_RPAREN); exp_k(TK_LPAREN);
+                                    uint32_t ns = ((g >> 2) & 1u) + ((g >> 1) & 1u) + (g & 1u);
+                                    for (uint32_t b = 0; b < 8u && hw_ok; b++) {
+                                        if (b > 0u) exp_k(TK_PLUS);
+                                        exp_k(TK_LPAREN); exp_k(TK_BANG); exp_k(TK_BANG); exp_k(TK_LPAREN); exp_k(TK_LPAREN);
+                                        for (uint32_t s_i = 0; s_i < ns && hw_ok; s_i++) exp_k(TK_LPAREN);
+                                        if (hw_ok && c + wlen <= hw_end) {
+                                            if (c != ws) {
+                                                for (uint32_t j = 0; j < wlen; j++) {
+                                                    uint8_t k0 = __ldg(kinds + ws + j);
+                                                    if (__ldg(kinds + c + j) != k0) { hw_ok = false; break; }
+                                                    if (k0 == TK_SIZEOF && dm && ws + j + 4u < we &&
+                                                        __ldg(kinds + ws + j + 1u) == TK_LPAREN &&
+                                                        __ldg(kinds + ws + j + 2u) == TK_STRUCT &&
+                                                        __ldg(kinds + ws + j + 3u) == TK_LBRACE &&
+                                                        __ldg(kinds + c + j + 1u) == TK_LPAREN &&
+                                                        __ldg(kinds + c + j + 2u) == TK_STRUCT &&
+                                                        __ldg(kinds + c + j + 3u) == TK_LBRACE) {
+                                                        uint32_t rb0 = __ldg(dm + ws + j + 3u);
+                                                        uint32_t rb1 = __ldg(dm + c + j + 3u);
+                                                        if (rb0 != UINT32_MAX && rb1 != UINT32_MAX &&
+                                                            rb0 + 1u < we && rb1 + 1u < hw_end &&
+                                                            (rb0 - (ws + j)) == (rb1 - (c + j)) &&
+                                                            __ldg(kinds + rb0 + 1u) == TK_RPAREN &&
+                                                            __ldg(kinds + rb1 + 1u) == TK_RPAREN &&
+                                                            is_static_assert_only_struct_dev(kinds, dm, ws + j + 3u, rb0) &&
+                                                            is_static_assert_only_struct_dev(kinds, dm, c + j + 3u, rb1)) {
+                                                            j = (rb0 + 1u) - ws;
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if (k0 == TK_INT || k0 == TK_CHAR || k0 == TK_FLOAT || k0 == TK_IDENT) {
+                                                        if (__ldg(tvals + c + j) != __ldg(tvals + ws + j) ||
+                                                            __ldg(cur.ts->d_flags + c + j) != __ldg(cur.ts->d_flags + ws + j)) {
+                                                            hw_ok = false; break;
+                                                        }
+                                                        if (k0 == TK_IDENT) {
+                                                            uint32_t l0 = __ldg(cur.lens + ws + j);
+                                                            if (__ldg(cur.lens + c + j) != l0 ||
+                                                                !dev_streq(cur.src + __ldg(cur.offs + c + j), l0,
+                                                                           cur.src + __ldg(cur.offs + ws + j), l0)) {
+                                                                hw_ok = false; break;
+                                                            }
+                                                        }
+                                                    } else if (k0 == TK_STR) {
+                                                        uint32_t l0 = __ldg(cur.lens + ws + j);
+                                                        if (__ldg(cur.lens + c + j) != l0 ||
+                                                            __ldg(cur.ts->d_flags + c + j) != __ldg(cur.ts->d_flags + ws + j) ||
+                                                            !dev_streq(cur.src + __ldg(cur.offs + c + j), l0,
+                                                                       cur.src + __ldg(cur.offs + ws + j), l0)) {
+                                                            hw_ok = false; break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            c += wlen;
+                                        } else hw_ok = false;
+                                        if (g & 4u) { exp_k(TK_RPAREN); exp_k(TK_SHR); exp_i(32ULL); }
+                                        if (g & 2u) { exp_k(TK_RPAREN); exp_k(TK_SHR); exp_i(16ULL); }
+                                        if (g & 1u) { exp_k(TK_RPAREN); exp_k(TK_SHR); exp_i(8ULL); }
+                                        exp_k(TK_RPAREN); exp_k(TK_AMP); exp_k(TK_LPAREN); exp_i(1ULL); exp_k(TK_SHL); exp_i((uint64_t)b);
+                                        exp_k(TK_RPAREN); exp_k(TK_RPAREN); exp_k(TK_RPAREN);
+                                    }
+                                    exp_k(TK_RPAREN); exp_k(TK_RPAREN);
                                 }
-                                if (!wev.failed && wc.pos == we && vsp < 62) {
-                                    vals[vsp] = (int64_t)__popcll((unsigned long long)wv);
-                                    vct[vsp]  = 1;
-                                    vsp++;
-                                    pos = hw_end;
-                                    expect_val = false;
-                                    continue;
+                                exp_k(TK_RPAREN); exp_k(TK_RPAREN); exp_k(TK_RPAREN);
+                                if (hw_ok && c == hw_end) {
+                                    TokCursor wc{cur.ts, ws, we, cur.dscr};
+                                    ConstEval wev{wc, env, depth + 1, ltabs};
+                                    int64_t wv = 0;
+                                    if (!wev.try_fast_eval_int_const(wv, false)) {
+                                        wc.pos = ws;
+                                        wv = wev.eval_prec(1);
+                                    }
+                                    if (!wev.failed && wc.pos == we && (wev.last_ct >= 2 || wv >= 0) && vsp < 62) {
+                                        vals[vsp] = (int64_t)__popcll((unsigned long long)wv);
+                                        vct[vsp]  = 1;
+                                        vsp++;
+                                        pos = hw_end;
+                                        expect_val = false;
+                                        continue;
+                                    }
                                 }
                             }
                         }
                     }
 
                     uint8_t nk = (pos + 1 < end) ? __ldg(kinds + pos + 1) : TK_EOF;
+                    if (nk == TK_TYPEOF && pos + 5 < end && __ldg(kinds + pos + 2) == TK_LPAREN) {
+                        uint32_t crp = UINT32_MAX;
+                        if (dm_full) {
+                            uint32_t m = __ldg(dm_full + pos);
+                            if (m != UINT32_MAX && m > pos + 4u && m < end) crp = m;
+                        } else {
+                            int pd = 1;
+                            uint32_t q = pos + 1u;
+                            while (q < end && q - pos < 16u && pd > 0) {
+                                uint8_t qk = __ldg(kinds + q);
+                                if (qk == TK_LPAREN) pd++;
+                                else if (qk == TK_RPAREN) pd--;
+                                q++;
+                            }
+                            if (pd == 0 && q > pos + 5u) crp = q - 1u;
+                        }
+                        if (crp != UINT32_MAX) {
+                            uint8_t cop = 0, dsz = 0;
+                            if (parse_fast_int_type(pos + 1u, crp, cop, dsz)) {
+                                if (osp >= 62) { cur.pos = save_pos; return false; }
+                                ops[osp++] = cop;
+                                pos = crp + 1u;
+                                continue;
+                            }
+                        }
+                    }
                     if (nk == TK_IDENT && pos + 2 < end && __ldg(kinds + pos + 2) == TK_RPAREN) {
                         uint64_t th = __ldg(tvals + pos + 1);
                         if (th == last_td_h && last_td_op != 0) {
@@ -4959,11 +5301,20 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                     bool found_f = false;
                     bool direct_found = false;
                     if (cur.kind() == TK_IDENT) {
-                        for (uint32_t k = 0; k < t.members_count; k++) {
-                            const FieldRec& cf = env.fields[t.members_start + k];
+                        if (fidx < t.members_count) {
+                            const FieldRec& cf = env.fields[t.members_start + fidx];
                             if (!cf.is_anon && cf.name_hash == cur.tok_val() && cf.name_len == cur.tok_len() &&
                                 dev_streq(tu_str_ptr(env, cur.ts->d_src, cf.name_off), cf.name_len, cur.tok_str(), cur.tok_len())) {
-                                fidx = k; f = cf; ex = 0; found_f = true; direct_found = true; break;
+                                f = cf; ex = 0; found_f = true; direct_found = true;
+                            }
+                        }
+                        if (!found_f) {
+                            for (uint32_t k = 0; k < t.members_count; k++) {
+                                const FieldRec& cf = env.fields[t.members_start + k];
+                                if (!cf.is_anon && cf.name_hash == cur.tok_val() && cf.name_len == cur.tok_len() &&
+                                    dev_streq(tu_str_ptr(env, cur.ts->d_src, cf.name_off), cf.name_len, cur.tok_str(), cur.tok_len())) {
+                                    fidx = k; f = cf; ex = 0; found_f = true; direct_found = true; break;
+                                }
                             }
                         }
                         if (!found_f) {
@@ -8109,6 +8460,10 @@ __device__ inline void exec_top_asm_fast_dev(
         if (try_emit_a64_module_asm_dev(env, ts.d_src, buf, w)) return;
     } else if (p0 + 12u <= w && dev_streq_cstr(buf + p0, 12u, ".pushsection")) {
         if (try_emit_a64_module_asm_dev(env, ts.d_src, buf, w)) return;
+    } else if ((p0 + 5u <= w && dev_streq_cstr(buf + p0, 5u, ".weak")) ||
+               (p0 + 6u <= w && dev_streq_cstr(buf + p0, 6u, ".globl")) ||
+               (p0 + 7u <= w && dev_streq_cstr(buf + p0, 7u, ".global"))) {
+        if (try_emit_a64_module_asm_dev(env, ts.d_src, buf, w)) return;
     }
     if (!at_cap) {
         env.asm_text_used = aoff + w + 1u;
@@ -11142,18 +11497,47 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             uint8_t link = is_reg ? LINK_LOCAL : ((dflags & SF_STATIC) ? LINK_STATIC : (is_extern ? LINK_EXTERN : LINK_GLOBAL));
 
                             bool is_incomp_arr = (has_init && env.types[decl_tid].kind == TY_ARRAY && !env.types[decl_tid].is_complete);
+                            // Unwrap redundant matching `(struct TAG){ ... }` compound-literal wrapper on
+                            // a direct file-scope struct initializer (e.g. DEFINE_STATIC_KEY_FALSE) so it
+                            // can offload cleanly to Phase 3B-Init.
+                            if (has_init && env.types[decl_tid].kind == TY_STRUCT &&
+                                cur.pos + 5u < cur.end && ts.d_match &&
+                                cur.kind() == TK_LPAREN && cur.kind(1) == TK_STRUCT &&
+                                cur.kind(2) == TK_IDENT && cur.kind(3) == TK_RPAREN &&
+                                cur.kind(4) == TK_LBRACE) {
+                                uint32_t cl_lb = cur.pos + 4u;
+                                uint32_t cl_rb = ts.d_match[cl_lb];
+                                if (cl_rb != UINT32_MAX && cl_rb + 1u < cur.end) {
+                                    uint8_t aft = __ldg(ts.d_kind + cl_rb + 1u);
+                                    if (aft == TK_SEMI || aft == TK_COMMA) {
+                                        int32_t tag_sid = tu_find_sym(env, ts.d_src, env.tag_hash,
+                                            cur.tok_val(2), ts.d_src + cur.tok_off(2), cur.tok_len(2));
+                                        if (tag_sid >= 0 && env.syms[tag_sid].type_id == decl_tid)
+                                            cur.pos = cl_lb;
+                                    }
+                                }
+                            }
                             uint32_t lb = cur.pos;
                             uint32_t rb = (has_init && cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[lb] != UINT32_MAX && ts.d_match[lb] < cur.end)
                                           ? ts.d_match[lb] : UINT32_MAX;
-                            // A file-scope compound literal allocates a distinct
-                            // object while parsing its initializer. Keep these
-                            // allocations in source order even when a later
-                            // initializer is too small for the deferred queue.
+                            // A file-scope address-taken or array-decaying compound literal
+                            // allocates a distinct object while parsing its initializer.
+                            // Value-only `(struct|union TAG){...}` directly following
+                            // `{`, `,`, or `=` initializes the enclosing aggregate in-place
+                            // without allocating a symbol.
                             bool ordered_literals = false;
                             if ((env.compile_flags & CF_AARCH64) && rb != UINT32_MAX && rb > lb + 8u) {
                                 for (uint32_t j = lb + 2; j < rb; ++j) {
                                     if (__ldg(ts.d_kind + j) == TK_LBRACE &&
                                         __ldg(ts.d_kind + j - 1) == TK_RPAREN) {
+                                        if (j >= lb + 5u &&
+                                            __ldg(ts.d_kind + j - 2) == TK_IDENT &&
+                                            (__ldg(ts.d_kind + j - 3) == TK_STRUCT || __ldg(ts.d_kind + j - 3) == TK_UNION) &&
+                                            __ldg(ts.d_kind + j - 4) == TK_LPAREN) {
+                                            uint8_t prev = __ldg(ts.d_kind + j - 5);
+                                            if (prev == TK_LBRACE || prev == TK_COMMA || prev == TK_ASSIGN)
+                                                continue;
+                                        }
                                         ordered_literals = true;
                                         break;
                                     }
@@ -11218,9 +11602,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
 
-                                // Phase 3B-Init Deferral: offload braced struct/array inits (>64 tokens, or >8 tokens in custom sections!) across ALL 82 SMs!
+                                // Phase 3B-Init Deferral: offload braced struct/array inits (>64 tokens, or >8 tokens for complete structs!) across ALL 82 SMs!
                                 if (!ordered_literals && deferred_inits && deferred_init_cnt && rb != UINT32_MAX &&
-                                    (rb > lb + 64u || (vsec >= SEC_FIRST_CUSTOM && vt.kind == TY_STRUCT && vt.is_complete && rb > lb + 8u))) {
+                                    (rb > lb + 64u || (vt.kind == TY_STRUCT && vt.is_complete && rb > lb + 8u))) {
                                     if (vt.kind == TY_STRUCT && vt.is_complete) {
                                         bool has_flex = (vt.members_count > 0 &&
                                                          env.types[env.fields[vt.members_start + vt.members_count - 1].type_id].kind == TY_ARRAY &&

@@ -2448,10 +2448,59 @@ __device__ __forceinline__ bool a64_ident_call_mutates_tu(
         return env.syms[sid].inline_tu_mut &&
                (env.syms[sid].is_inline_asm == 1u || env.syms[sid].is_inline_asm == 4u);
     }
-    if (nl >= 10u && dev_streq(nm, 10u, "__builtin_", 10u) &&
-        h != decl_fnv1a_cstr("__builtin_sqrt") && h != decl_fnv1a_cstr("__builtin_sqrtf") &&
-        h != decl_fnv1a_cstr("__builtin_lrint") && h != decl_fnv1a_cstr("__builtin_lrintf")) {
-        return false;
+    if (nl >= 10u && dev_streq(nm, 10u, "__builtin_", 10u)) {
+        // Only whitelist TK_IDENT __builtin_* names lowered inline in gen_primary
+        // without calling tu_add_sym; any unrecognized __builtin_* falls through to
+        // implicit-extern tu_add_sym and MUST stay out of parallel Phase 1.
+        if (nl == 16u && h == decl_fnv1a_cstr("__builtin_strcmp") &&
+            dev_streq(nm, 16u, "__builtin_strcmp", 16u)) {
+            return tu_find_sym_ro(env, wave_src, env.sym_hash,
+                                  decl_fnv1a_cstr("strcmp"), "strcmp", 6u) < 0;
+        }
+        A64Fp fp = A64Fp::find(h);
+        if (fp.builtin && fp.op != A64Fp::Sqrt && fp.op != A64Fp::Lrint) return false;
+        if (h == decl_fnv1a_cstr("__builtin_add_overflow_p") ||
+            h == decl_fnv1a_cstr("__builtin_sub_overflow_p") ||
+            h == decl_fnv1a_cstr("__builtin_mul_overflow_p") ||
+            h == decl_fnv1a_cstr("__builtin_counted_by_ref") ||
+            h == decl_fnv1a_cstr("__builtin_fpclassify") ||
+            h == decl_fnv1a_cstr("__builtin_isinf") ||
+            h == decl_fnv1a_cstr("__builtin_isinf_sign") ||
+            h == decl_fnv1a_cstr("__builtin_signbit") ||
+            h == decl_fnv1a_cstr("__builtin_signbitf") ||
+            h == decl_fnv1a_cstr("__builtin_signbitl") ||
+            h == decl_fnv1a_cstr("__builtin_isnormal") ||
+            h == decl_fnv1a_cstr("__builtin_isfinite") ||
+            h == decl_fnv1a_cstr("__builtin_isnan") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_get_fpcr") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_set_fpcr") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32b") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32h") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32w") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32x") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32cb") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32ch") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32cw") ||
+            h == decl_fnv1a_cstr("__builtin_aarch64_crc32cx") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_add4s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_rev32") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_shl4s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_sri4s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_trn1s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_trn2s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_add2d") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_mul4s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_uzp1s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_uzp2s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_ushr2d") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_xtn2d") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_shrn2d") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_umlal2s") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_ld4q_u8") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_st4q_u8") ||
+            h == decl_fnv1a_cstr("__builtin_gpucc_pmull64")) {
+            return false;
+        }
     }
     return true;
 }

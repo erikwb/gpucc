@@ -745,6 +745,10 @@ struct FuncCompilerT {
                         } else if (sid >= 0 && (env->syms[sid].kind == SYM_TYPEDEF ||
                                                 (env->syms[sid].kind == SYM_FUNC && env->syms[sid].is_inline_asm == 2))) {
                             return -1; // typedef cast or const-return helper -> ConstEval fallback
+                        } else if (nl == 16u && h == decl_fnv1a_cstr("__builtin_strcmp") &&
+                                   p + 1u < e && __ldg(cur.kinds + p + 1u) == TK_LPAREN &&
+                                   dev_streq_cstr(nm, 16u, "__builtin_strcmp")) {
+                            return -1; // compile-time string literal comparison -> is_range_pure_const fallback
                         } else {
                             return 0;  // runtime global / func / unknown!
                         }
@@ -808,7 +812,7 @@ struct FuncCompilerT {
 
     __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0) {
         ConstProfGuard _pg(prof);
-        if (pdep > 48 || s >= e || e - s > 16384) return false;
+        if (pdep > 48 || s >= e || e - s > 131072) return false;
         uint32_t orig_s = s, orig_e = e;
         if (orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
@@ -871,19 +875,38 @@ struct FuncCompilerT {
             out_val = is_range_pure_const(s + 2, e - 1, dummy, pdep + 1) ? 1 : 0;
             return memo_store(true, out_val, 1);
         }
-        // O(1) Fast-path for Linux `BUILD_BUG_ON_ZERO(e)` = `(int)(sizeof(struct { int : (-!!(e)); }))` -> always 0!
-        if (dm && e - s >= 9u) {
+        // O(1) Fast-path for `__builtin_strcmp("lit1", "lit2")` (Linux `kernel/sched/fair.c`)
+        if (s + 5 <= e && __ldg(cur.kinds + s) == TK_IDENT &&
+            __ldg(cur.lens + s) == 16u && __ldg(cur.vals + s) == decl_fnv1a_cstr("__builtin_strcmp") &&
+            __ldg(cur.kinds + s + 1) == TK_LPAREN && (!dm || __ldg(dm + s + 1) == e - 1) &&
+            dev_streq_cstr(cur.src + __ldg(cur.offs + s), 16u, "__builtin_strcmp")) {
+            TokCursor sc_cur{cur.ts, s, e, cur.dscr};
+            int64_t cmp_v = 0;
+            if (try_parse_builtin_strcmp_dev(sc_cur, cmp_v) && sc_cur.pos == e) {
+                out_val = cmp_v;
+                return memo_store(true, out_val, 0);
+            }
+            return memo_store(false, 0, 0);
+        }
+        // O(1) Fast-path for Linux `BUILD_BUG_ON_ZERO(e)`:
+        //   6.x: `(int)(sizeof(struct { int : (-!!(e)); }))` -> 0
+        //   7.x: `(int)(sizeof(struct { _Static_assert(!(e), ...); }))` -> 0
+        if (dm && e - s >= 7u) {
             uint32_t ps = s, pe = e;
             if (__ldg(cur.kinds + ps) == TK_LPAREN && __ldg(cur.kinds + ps + 1) == TK_INT_KW &&
                 __ldg(cur.kinds + ps + 2) == TK_RPAREN) {
                 ps += 3;
                 peel_outer_parens(ps, pe);
             }
-            if (pe - ps >= 8u && __ldg(cur.kinds + ps) == TK_SIZEOF &&
+            if (pe - ps >= 7u && __ldg(cur.kinds + ps) == TK_SIZEOF &&
                 __ldg(cur.kinds + ps + 1) == TK_LPAREN && __ldg(dm + ps + 1) == pe - 1 &&
                 __ldg(cur.kinds + ps + 2) == TK_STRUCT && __ldg(cur.kinds + ps + 3) == TK_LBRACE) {
                 uint32_t rb = __ldg(dm + ps + 3);
-                if (rb == pe - 2 && __ldg(cur.kinds + ps + 4) == TK_INT_KW &&
+                if (rb == pe - 2 && __ldg(cur.kinds + ps + 4) == TK_STATIC_ASSERT &&
+                    is_static_assert_only_struct_dev(cur.kinds, dm, ps + 3, rb)) {
+                    out_val = 0; return memo_store(true, 0, 0);
+                }
+                if (pe - ps >= 8u && rb == pe - 2 && __ldg(cur.kinds + ps + 4) == TK_INT_KW &&
                     __ldg(cur.kinds + ps + 5) == TK_COLON && __ldg(cur.kinds + rb - 1) == TK_SEMI) {
                     // Verify single unnamed bitfield (no other ';' inside `{ ... }`)
                     bool single_bf = true;
@@ -1114,6 +1137,17 @@ struct FuncCompilerT {
                 uint64_t h = cur.vals[p];
                 const char* nm = cur.src + cur.offs[p];
                 uint32_t nl = cur.lens[p];
+                if (nl == 16u && h == decl_fnv1a_cstr("__builtin_strcmp") &&
+                    p + 1 < e && cur.kinds[p + 1] == TK_LPAREN &&
+                    dev_streq_cstr(nm, 16u, "__builtin_strcmp")) {
+                    TokCursor sc_cur{cur.ts, p, e, cur.dscr};
+                    int64_t dummy_cmp = 0;
+                    if (try_parse_builtin_strcmp_dev(sc_cur, dummy_cmp)) {
+                        p = sc_cur.pos - 1;
+                        continue;
+                    }
+                    return memo_store(false, 0, 0);
+                }
                 int32_t li = find_local(h, nm, nl);
                 if (li >= 0) {
                     if (sc->locals[li].kind == 3 || sc->locals[li].kind == 2 ||
@@ -1145,15 +1179,38 @@ struct FuncCompilerT {
             if (k == TK_LPAREN && p + 1 < e) {
                 // Allow casts `(type)` and parenthesized expressions; disallow function calls `)(`
                 if (p > s && cur.kinds[p-1] == TK_RPAREN && p != after_type_cast) {
-                    // A parenthesized operand after a primitive integer cast
-                    // such as (long long)(x) is not an indirect call.
+                    // A parenthesized operand after a primitive integer or integer-typedef cast
+                    // such as `(long long)(x)` or `(u64)(x)` is not an indirect call.
                     uint32_t lp = dm ? __ldg(dm + p - 1) : UINT32_MAX;
                     if (lp < s || lp >= p - 2 || cur.kinds[lp] != TK_LPAREN) return false;
+                    bool has_prim = false;
+                    int n_td = 0;
                     for (uint32_t q = lp + 1; q < p - 1; ++q) {
                         uint8_t t = cur.kinds[q];
-                        if (t != TK_INT_KW && t != TK_SIGNED && t != TK_UNSIGNED && t != TK_LONG &&
-                            t != TK_CHAR_KW && t != TK_SHORT && t != TK_BOOL) return false;
+                        if (t == TK_INT_KW || t == TK_SIGNED || t == TK_UNSIGNED || t == TK_LONG ||
+                            t == TK_CHAR_KW || t == TK_SHORT || t == TK_BOOL) {
+                            has_prim = true;
+                        } else if (t == TK_CONST || t == TK_VOLATILE) {
+                            continue;
+                        } else if (t == TK_IDENT && n_td == 0 && !has_prim) {
+                            uint64_t th = cur.vals[q];
+                            const char* tn = cur.src + cur.offs[q];
+                            uint32_t tl = cur.lens[q];
+                            int32_t tli = find_local(th, tn, tl);
+                            uint32_t ttid = UINT32_MAX;
+                            if (tli >= 0) {
+                                if (sc->locals[tli].kind == 2) ttid = sc->locals[tli].type_id;
+                            } else {
+                                int32_t tsid = tu_find_sym(*env, cur.src, env->sym_hash, th, tn, tl);
+                                if (tsid >= 0 && env->syms[tsid].kind == SYM_TYPEDEF) ttid = env->syms[tsid].type_id;
+                            }
+                            if (ttid == UINT32_MAX || !ty_is_int(env->types[ttid])) return false;
+                            n_td = 1;
+                        } else {
+                            return false;
+                        }
                     }
+                    if ((!has_prim && n_td == 0) || (has_prim && n_td > 0)) return false;
                 }
             }
             // Disallow unary deref `*x` or address-of `&x` (heuristic: `*` after unary/open, `&` after unary/open)
@@ -1210,7 +1267,7 @@ struct FuncCompilerT {
     // be evaluated for side effects before taking the known constant branch!
     __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
         ConstProfGuard _pg(prof);
-        if (bdep > 48 || s >= e || e - s > 16384) return false;
+        if (bdep > 48 || s >= e || e - s > 131072) return false;
         uint32_t orig_s = s, orig_e = e;
         if (orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
@@ -2234,16 +2291,63 @@ struct FuncCompilerT {
                 int li = find_local(cur.vals[id], name, cur.lens[id]);
                 int sid = -1;
                 int64_t add = 0;
+                bool is_ptr_base = false;
+                uint32_t ctid = UINT32_MAX;
                 if (li >= 0) {
-                    if (sc->locals[li].kind == 1 || sc->locals[li].kind == 5) sid = sc->locals[li].rbp_off;
-                    else return false;
+                    if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 2) {
+                        sid = sc->locals[li].known_sym_id;
+                        add = sc->locals[li].enum_val;
+                        ctid = sc->locals[li].type_id;
+                        is_ptr_base = true;
+                    } else if (sc->locals[li].kind == 1 || sc->locals[li].kind == 5) {
+                        sid = sc->locals[li].rbp_off;
+                    } else {
+                        return false;
+                    }
                 } else {
                     sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[id], name, cur.lens[id]);
                 }
                 if (sid < 0 || env->syms[sid].kind != SYM_VAR || env->syms[sid].is_tls) return false;
-                uint32_t ctid = env->syms[sid].type_id;
+                if (!is_ptr_base) ctid = env->syms[sid].type_id;
                 auto walk_direct_chain = [&](uint32_t& q, uint32_t limit) -> bool {
                     while (q < limit) {
+                        if (is_ptr_base) {
+                            if (cur.kinds[q] == TK_ARROW && q + 1 < limit && cur.kinds[q + 1] == TK_IDENT &&
+                                ctid < env->num_types && env->types[ctid].kind == TY_PTR) {
+                                uint32_t ptid = env->types[ctid].base;
+                                if (ptid >= env->num_types) return false;
+                                FieldRec f{}; unsigned extra = 0;
+                                if (!tu_find_field(*env, cur.src, ptid, cur.vals[q + 1],
+                                                   cur.src + cur.offs[q + 1], cur.lens[q + 1], f, extra) || f.bit_width)
+                                    return false;
+                                add += (int64_t)(extra + f.offset);
+                                ctid = f.type_id;
+                                is_ptr_base = false;
+                                q += 2;
+                                continue;
+                            }
+                            if (cur.kinds[q] == TK_LBRACK && ctid < env->num_types &&
+                                env->types[ctid].kind == TY_PTR) {
+                                uint32_t rb = q + 1; int bd = 1;
+                                while (rb < limit && bd > 0) {
+                                    if (cur.kinds[rb] == TK_LBRACK) bd++;
+                                    else if (cur.kinds[rb] == TK_RBRACK) bd--;
+                                    rb++;
+                                }
+                                int64_t bidx = 0;
+                                if (bd != 0 || !is_range_pure_const(q + 1, rb - 1, bidx) || bidx < 0) return false;
+                                uint32_t etid = env->types[ctid].base;
+                                if (etid >= env->num_types || env->types[etid].size == 0u) return false;
+                                uint32_t esz = env->types[etid].size;
+                                if (bidx > INT32_MAX / (int64_t)esz) return false;
+                                add += bidx * (int64_t)esz;
+                                ctid = etid;
+                                is_ptr_base = false;
+                                q = rb;
+                                continue;
+                            }
+                            return false;
+                        }
                         if (cur.kinds[q] == TK_DOT && q + 1 < limit && cur.kinds[q + 1] == TK_IDENT) {
                             FieldRec f{}; unsigned extra = 0;
                             if (!tu_find_field(*env, cur.src, ctid, cur.vals[q + 1],
@@ -2275,7 +2379,7 @@ struct FuncCompilerT {
                     }
                     return q == limit;
                 };
-                if (!walk_direct_chain(q, base_e)) return false;
+                if (!walk_direct_chain(q, base_e) || is_ptr_base) return false;
                 FieldRec f{}; unsigned extra = 0;
                 if (!tu_find_field(*env, cur.src, ctid, cur.vals[rp + 2],
                                    cur.src + cur.offs[rp + 2], cur.lens[rp + 2], f, extra) || f.bit_width)
@@ -2363,7 +2467,8 @@ struct FuncCompilerT {
                 if (ipd > 0) irp++;
             }
             if (ipd == 0 && irp + 1 < e &&
-                (cur.kinds[irp + 1] == TK_DOT || cur.kinds[irp + 1] == TK_LBRACK ||
+                (cur.kinds[irp + 1] == TK_DOT || cur.kinds[irp + 1] == TK_ARROW ||
+                 cur.kinds[irp + 1] == TK_LBRACK ||
                  cur.kinds[irp + 1] == TK_PLUS || cur.kinds[irp + 1] == TK_MINUS)) {
                 uint32_t is = p + 1, ie = irp;
                 while (is + 1 < ie && cur.kinds[is] == TK_LPAREN && cur.kinds[ie - 1] == TK_RPAREN) {
@@ -2410,9 +2515,21 @@ struct FuncCompilerT {
                 uint32_t ctid = from_known_ptr ? known_ptr_tid : env->syms[sid].type_id;
                 bool is_ptr_rval = from_known_ptr;
                 p = base_next_pos;
-                // Follow `.field` and `[const_idx]`!
+                // Follow `.field`, `->field` (on a known compile-time pointer), and `[const_idx]`!
                 while (p < e) {
-                    if (cur.kinds[p] == TK_DOT && p + 1 < e && cur.kinds[p + 1] == TK_IDENT) {
+                    if (cur.kinds[p] == TK_ARROW && p + 1 < e && cur.kinds[p + 1] == TK_IDENT) {
+                        if (!is_ptr_rval || ctid >= env->num_types || env->types[ctid].kind != TY_PTR) return false;
+                        uint32_t ptid = env->types[ctid].base;
+                        if (ptid >= env->num_types) return false;
+                        FieldRec f{}; uint32_t ex = 0;
+                        if (!tu_find_field(*env, cur.src, ptid, cur.vals[p + 1], cur.src + cur.offs[p + 1], cur.lens[p + 1], f, ex))
+                            return false;
+                        if (a64 && f.bit_width) return false;
+                        out_add += (int64_t)(f.offset + ex);
+                        ctid = f.type_id;
+                        is_ptr_rval = false;
+                        p += 2;
+                    } else if (cur.kinds[p] == TK_DOT && p + 1 < e && cur.kinds[p + 1] == TK_IDENT) {
                         if (a64 && is_ptr_rval) return false;
                         FieldRec f{}; uint32_t ex = 0;
                         if (tu_find_field(*env, cur.src, ctid, cur.vals[p + 1], cur.src + cur.offs[p + 1], cur.lens[p + 1], f, ex)) {
@@ -3864,6 +3981,70 @@ struct FuncCompilerT {
     }
 #endif
 
+    // Fold large pure-constant integer-cast expressions `((int_type)(...))`
+    // (e.g. Linux 7.4 GENMASK / GENMASK_ULL / BIT_TYPE) directly via ConstEval.
+    __device__ __noinline__ bool try_fold_large_int_cast_paren(
+        uint32_t s, uint32_t e, int64_t& out_cv, uint32_t& out_tid)
+    {
+        const uint32_t* dm = cur.ts->d_match;
+        if (!dm || e <= s + 32u) return false;
+        while (s + 1u < e && __ldg(cur.kinds + s) == TK_LPAREN && __ldg(dm + s) == e - 1u) {
+            ++s; --e;
+        }
+        if (e <= s + 30u || __ldg(cur.kinds + s) != TK_LPAREN) return false;
+        uint32_t crp = __ldg(dm + s);
+        if (crp == UINT32_MAX || crp <= s + 1u || crp + 2u >= e ||
+            __ldg(cur.kinds + crp + 1u) != TK_LPAREN || __ldg(dm + crp + 1u) != e - 1u) {
+            return false;
+        }
+        uint32_t cast_tid = UINT32_MAX;
+        uint32_t ts = s + 1u, te = crp;
+        if (ts + 1u == te && __ldg(cur.kinds + ts) == TK_IDENT) {
+            uint64_t th = cur.vals[ts];
+            const char* tn = cur.src + cur.offs[ts];
+            uint32_t tl = cur.lens[ts];
+            if (find_local(th, tn, tl) < 0) {
+                int32_t tsid = tu_find_sym(*env, cur.src, env->sym_hash, th, tn, tl);
+                if (tsid >= 0 && env->syms[tsid].kind == SYM_TYPEDEF) {
+                    uint32_t tid = env->syms[tsid].type_id;
+                    const TypeRec& ct = env->types[tid];
+                    if (ct.kind >= TY_BOOL && ct.kind <= TY_U64 && !ct.is_atomic) cast_tid = tid;
+                }
+            }
+        } else {
+            bool is_u = false, is_sig = false, is_b = false, is_c = false, is_s = false, is_i = false, ok_t = true;
+            int n_long = 0;
+            for (uint32_t q = ts; q < te; ++q) {
+                uint8_t tk = __ldg(cur.kinds + q);
+                if (tk == TK_UNSIGNED) is_u = true;
+                else if (tk == TK_SIGNED) is_sig = true;
+                else if (tk == TK_INT_KW) is_i = true;
+                else if (tk == TK_CONST || tk == TK_VOLATILE) {}
+                else if (tk == TK_BOOL) is_b = true;
+                else if (tk == TK_CHAR_KW) is_c = true;
+                else if (tk == TK_SHORT) is_s = true;
+                else if (tk == TK_LONG) n_long++;
+                else { ok_t = false; break; }
+            }
+            bool any_spec = is_u || is_sig || is_i || is_b || is_c || is_s || (n_long > 0);
+            if (ok_t && any_spec && !(is_u && is_sig) && n_long <= 2 &&
+                ((int)is_b + (int)is_c + (int)is_s + (n_long > 0 ? 1 : 0)) <= 1 &&
+                !(is_b && (is_u || is_sig || is_i))) {
+                if (is_b) cast_tid = TID_BOOL;
+                else if (is_c) cast_tid = (is_u || (!is_sig && (env->compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8;
+                else if (is_s) cast_tid = is_u ? TID_U16 : TID_I16;
+                else if (n_long > 0) cast_tid = is_u ? TID_U64 : TID_I64;
+                else cast_tid = is_u ? TID_U32 : TID_I32;
+            }
+        }
+        if (cast_tid == UINT32_MAX) return false;
+        int64_t cv = 0;
+        if (!is_range_pure_const(s, e, cv)) return false;
+        out_cv = cv;
+        out_tid = cast_tid;
+        return true;
+    }
+
     __device__ __noinline__ ExprVal gen_primary(int depth) {
         if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
@@ -4123,6 +4304,21 @@ struct FuncCompilerT {
                 return {store ? TID_VOID : tid, false, 0, 0};
             }
 #endif
+            if (h == decl_fnv1a_cstr("__builtin_strcmp") && nl == 16u && cur.kind(1) == TK_LPAREN &&
+                dev_streq_cstr(nm, 16u, "__builtin_strcmp")) {
+                TokCursor sc_cur = cur;
+                int64_t cmp_v = 0;
+                if (try_parse_builtin_strcmp_dev(sc_cur, cmp_v)) {
+                    cur.pos = sc_cur.pos;
+                    a.mov_ri64(RAX, (uint64_t)cmp_v);
+                    return {TID_I32, false, 0, 0};
+                }
+                cur.pos++; // consume '__builtin_strcmp', leaving '(' for gen_call
+                int32_t sid = find_or_add_extern_func("strcmp", 6u, TID_I32);
+                if (sid >= 0) return gen_call(env->syms[sid].type_id, sid, depth + 1);
+                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                return {TID_I32, false, 0, 0};
+            }
             // Compare the operand with itself once. Unordered means NaN.
             if (h == decl_fnv1a_cstr("__builtin_isnan") && cur.kind(1) == TK_LPAREN &&
                 dev_streq_cstr(nm, nl, "__builtin_isnan")) {
@@ -4276,6 +4472,17 @@ struct FuncCompilerT {
                     a.mov_ri32(RAX, (uint32_t)m2.val);
                     cur.pos = rp_m + 1u;
                     return {TID_I32, false, 0, 0};
+                }
+            }
+            // Fold large pure-constant integer-cast expressions `((int_type)(...))`
+            // (e.g. Linux 7.4 GENMASK / BIT_TYPE) directly into a single mov immediate.
+            if (rp_m != UINT32_MAX && rp_m < cur.end && rp_m > cur.pos + 32u) {
+                int64_t cv = 0;
+                uint32_t cast_tid = UINT32_MAX;
+                if (try_fold_large_int_cast_paren(cur.pos, rp_m + 1u, cv, cast_tid)) {
+                    a.mov_ri64(RAX, (uint64_t)cv);
+                    cur.pos = rp_m + 1u;
+                    return {cast_tid, false, 0, 0};
                 }
             }
             // Peel redundant nested parentheses `((((expr))))` in 0 recursive calls
@@ -5409,6 +5616,18 @@ struct FuncCompilerT {
             cur.pos++;
             uint32_t tid = TID_I32;
             if (cur.kind() == TK_LPAREN) {
+                // O(1) fast-path for Linux 7.x `BUILD_BUG_ON_ZERO(e)` (`sizeof(struct { _Static_assert(...); }) == 0`).
+                if (cur.ts->d_match && cur.pos + 5u < cur.end &&
+                    cur.kind(1) == TK_STRUCT && cur.kind(2) == TK_LBRACE && cur.kind(3) == TK_STATIC_ASSERT) {
+                    uint32_t rp = __ldg(cur.ts->d_match + cur.pos);
+                    uint32_t rb = __ldg(cur.ts->d_match + cur.pos + 2u);
+                    if (rp != UINT32_MAX && rp < cur.end && rb == rp - 1u &&
+                        is_static_assert_only_struct_dev(cur.kinds, cur.ts->d_match, cur.pos + 2u, rb)) {
+                        cur.pos = rp + 1u;
+                        a.mov_ri64(RAX, is_al ? 1u : 0u);
+                        return {TID_U64, 0, 0, 0};
+                    }
+                }
                 TokCursor probe{cur.ts, cur.pos + 1, cur.end};
                 LocalTypedefTable lt_s = get_ltabs();
                 if (is_type_start(probe, *env, &lt_s)) {
@@ -6512,6 +6731,22 @@ struct FuncCompilerT {
                                 lhs = {TID_I32, false, 0, 0};
                                 cur_is_imm = true;
                                 cur_imm = m2.val;
+                                break;
+                            }
+                            int64_t cv = 0;
+                            uint32_t cast_tid = UINT32_MAX;
+                            if (outer_rp > cur.pos + 32u &&
+                                try_fold_large_int_cast_paren(cur.pos, outer_rp + 1u, cv, cast_tid)) {
+                                cur_imm_ir = a.pos;
+                                a.mov_ri64(RAX, (uint64_t)cv);
+                                cur.pos = outer_rp + 1u;
+                                lhs = {cast_tid, false, 0, 0};
+                                if (env->types[cast_tid].size >= 4) {
+                                    cur_is_imm = true;
+                                    cur_imm = cv;
+                                } else {
+                                    cur_is_imm = false;
+                                }
                                 break;
                             }
                         }
@@ -7992,26 +8227,39 @@ struct FuncCompilerT {
             return;
         }
 #endif
-        // GNU `__auto_type x = expr;` (used in Linux 6.12.6 min()/max()/clamp()/swap()!)
+        // GNU `__auto_type x [__attribute__((...))] = expr;` (Linux min()/max()/scoped_user_*!)
         if (cur.kind() == TK_AUTO_TYPE || (cur.kind() == TK_CONST && cur.kind(1) == TK_AUTO_TYPE)) {
             if (cur.kind() == TK_CONST) cur.pos++;
             warnings |= env->warnings.enabled & AW_GNU;
             cur.pos++; // consume __auto_type
+            DeclAttrInfo dattr{}; uint16_t dflags = 0, dalign = 0;
+            skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
             if (cur.kind() == TK_IDENT) {
                 uint32_t nt = cur.pos++;
+                skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
                 cur.match(TK_ASSIGN);
                 uint32_t is = cur.pos;
                 ExprVal rhs = gen_assign(depth + 1);
                 uint32_t ie = cur.pos;
                 uint32_t decl_tid = ty_decay(*env, rhs.type_id);
                 const TypeRec& vt = env->types[decl_tid];
-                int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 8);
+                int32_t slot = alloc_stack(vt.size ? vt.size : 8, al);
                 emit_store(decl_tid, RBP, slot);
-                int64_t l_kval = 0; uint8_t l_kk = 0;
-                if (is < ie && !ty_is_agg(vt) && !ty_is_float(vt) && is_range_pure_const(is, ie, l_kval)) {
+                int64_t l_kval = 0; uint8_t l_kk = 0; int32_t l_ksym = -1;
+                if (dattr.cleanup_len > 0) {
+                    int32_t csid = tu_find_sym(*env, cur.src, env->sym_hash,
+                                               dattr.cleanup_hash, cur.src + dattr.cleanup_off, dattr.cleanup_len);
+                    if (csid >= 0) {
+                        l_kk = 4;
+                        l_ksym = csid;
+                        env->syms[csid].is_referenced |= 1u;
+                    }
+                }
+                if (l_kk == 0 && is < ie && !ty_is_agg(vt) && !ty_is_float(vt) && is_range_pure_const(is, ie, l_kval)) {
                     l_kk = 1;
                 }
-                add_local(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, slot, 0, l_kval, l_kk, -1);
+                add_local(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, slot, 0, l_kval, l_kk, l_ksym);
             }
             cur.match(TK_SEMI);
             return;
@@ -8636,7 +8884,7 @@ struct FuncCompilerT {
             }
             if (cur.pos < cur.end && cur.kind() != TK_COLON) {
                 do {
-                    if (count == 4) return false;
+                    if (count == 5) return false;
                     auto& arg = lse.args[count];
                     if (cur.match(TK_LBRACK)) {
                         if (cur.kind() != TK_IDENT) return false;
@@ -8791,6 +9039,61 @@ struct FuncCompilerT {
             ++const_memo_epoch;
             return true;
         }
+        if (lse.kind == A64LseAsm::Casp) {
+            ExprVal old_v[2];
+            int32_t old_addr_slot[2], old_val_slot[2];
+            for (unsigned i = 0; i < 2; ++i) {
+                cur.pos = lse.args[i].begin; cur.end = lse.args[i].end;
+                old_v[i] = gen_addr(depth + 1);
+                const auto& ot = env->types[old_v[i].type_id];
+                if (cur.pos != cur.end || err_code || !old_v[i].is_lval || old_v[i].bit_width ||
+                    !ty_is_int(ot) || ot.size != 8) return false;
+                old_addr_slot[i] = alloc_stack(8, 8);
+                a.mov_mr64(RBP, old_addr_slot[i], RAX);
+                emit_load(old_v[i].type_id, RAX, 0, old_v[i].addr_space);
+                old_val_slot[i] = alloc_stack(8, 8);
+                a.mov_mr64(RBP, old_val_slot[i], RAX);
+            }
+            cur.pos = lse.args[2].begin; cur.end = lse.args[2].end;
+            ExprVal mv;
+            if (cur.match(TK_STAR)) {
+                ExprVal ptr = gen_unary(depth + 1);
+                const auto& pt = env->types[ty_decay(*env, ptr.type_id)];
+                if (pt.kind != TY_PTR) return false;
+                mv = {pt.base, true, 0, 0, env->types[pt.base].addr_space};
+            } else mv = gen_addr(depth + 1);
+            if (cur.pos != cur.end || err_code || !mv.is_lval || mv.bit_width || mv.addr_space ||
+                env->types[mv.type_id].size != 16) return false;
+            int32_t v_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, v_slot, RAX);
+            int32_t new_slot[2];
+            for (unsigned i = 0; i < 2; ++i) {
+                cur.pos = lse.args[3 + i].begin; cur.end = lse.args[3 + i].end;
+                ExprVal nv = gen_assign(depth + 1);
+                const auto& nt = env->types[ty_decay(*env, nv.type_id)];
+                if (cur.pos != cur.end || err_code || !ty_is_int(nt) || nt.size != 8) return false;
+                new_slot[i] = alloc_stack(8, 8);
+                a.mov_mr64(RBP, new_slot[i], RAX);
+            }
+            a.asm_barrier();
+            a.mov_rm64(RDI, RBP, old_val_slot[0]); // x0 = old1
+            a.mov_rm64(RSI, RBP, old_val_slot[1]); // x1 = old2
+            a.mov_rm64(RDX, RBP, new_slot[0]);     // x2 = new1
+            a.mov_rm64(RCX, RBP, new_slot[1]);     // x3 = new2
+            a.mov_rm64(RAX, RBP, v_slot);          // x8 = &v
+            a.a64_system(lse.acquire ? 0x4860fd02u : 0x48207d02u); // caspal / casp x0, x1, x2, x3, [x8]
+            a.mov_mr64(RBP, old_val_slot[0], RDI);
+            a.mov_mr64(RBP, old_val_slot[1], RSI);
+            a.asm_barrier();
+            for (unsigned i = 0; i < 2; ++i) {
+                a.mov_rm64(RAX, RBP, old_val_slot[i]);
+                a.mov_rm64(RCX, RBP, old_addr_slot[i]);
+                emit_store(old_v[i].type_id, RCX, 0, old_v[i].addr_space);
+                invalidate_local(lse.args[i]);
+            }
+            ++const_memo_epoch;
+            return true;
+        }
         return false;
     }
 
@@ -8819,7 +9122,10 @@ struct FuncCompilerT {
         unsigned pos = 0;
         A64AltBlock blk = a64_split_alternative(text, len, pos);
         if (!blk.ok) {
-            // Non-goto Linux ALTERNATIVE_CB(oldinstr, cpucap, cb) with 0-operand oldinstr
+            // Non-goto Linux ALTERNATIVE_CB(oldinstr, cpucap, cb):
+            //   - 0-operand oldinstr (e.g. pmr_sync: `dsb sy`)
+            //   - 1-output `=r` movz/movk sequence (vgic_ich_vtr, vgic_ich_hcr_trap_bits, __invalidate_icache_max_range)
+            //   - 1-inout `+r` __kern_hyp_va 5-insn sequence
             pos = 0;
             A64AltCbBlock cb = a64_split_alternative_cb(text, len, pos);
             if (!cb.ok || pos != len) return false;
@@ -8827,8 +9133,26 @@ struct FuncCompilerT {
             if (!a64_eval_u32_expr(cb.cap_s, cb.cap_n, cap) || !(cap & 0x8000u) || cap > 0xFFFFu) return false;
             int cb_sid = tu_find_sym(*env, cur.src, env->sym_hash, fnv1a_hash(cb.cb_s, cb.cb_n), cb.cb_s, cb.cb_n);
             if (cb_sid < 0 || env->syms[cb_sid].kind != SYM_FUNC) return false;
+
+            auto alloc_cb_site = [&](unsigned n_old) -> unsigned {
+                unsigned base = tu_alloc_asm_text(*env, sizeof(A64JumpSite) + 3);
+                if (base == UINT32_MAX) return 0;
+                unsigned id = ((base + 3) & ~3u) + 1;
+                A64JumpSite site{};
+                site.key = (uint32_t)cb_sid;
+                site.pc = UINT32_MAX;
+                site.target = UINT32_MAX;
+                site.capability = cap;
+                site.alt_pc = UINT32_MAX;
+                site.orig_len = (uint8_t)(n_old * 4u);
+                site.alt_len = 0;
+                a64_jump_site(*env, id) = site;
+                return id;
+            };
+
             uint32_t old_w[5];
             unsigned n_old = 0, lp = 0;
+            bool simple_ok = true;
             while (lp < cb.old_n) {
                 unsigned ls = lp;
                 while (lp < cb.old_n && cb.old_s[lp] != '\n') ++lp;
@@ -8836,12 +9160,99 @@ struct FuncCompilerT {
                 if (lp < cb.old_n) ++lp;
                 a64_trim_span(ln, ll);
                 if (!ll) continue;
-                if (n_old >= 5 || !a64_parse_alt_simple_word(ln, ll, old_w[n_old])) return false;
+                if (n_old >= 5 || !a64_parse_alt_simple_word(ln, ll, old_w[n_old])) { simple_ok = false; break; }
                 ++n_old;
             }
+            if (simple_ok && n_old) {
+                if (cur.kind() == TK_COLON) {
+                    if (!cur.match(TK_COLON) || !cur.match(TK_COLON)) return false;
+                    if (cur.match(TK_COLON) && cur.pos < cur.end) {
+                        char cl[16];
+                        unsigned cln = decode(cl, sizeof(cl));
+                        if (!dev_streq_cstr(cl, cln, "memory")) return false;
+                    }
+                }
+                if (cur.pos != cur.end) return false;
+                unsigned id = alloc_cb_site(n_old);
+                if (!id) return false;
+                a.asm_barrier();
+                a.a64_system(old_w[0], id, 1);
+                for (unsigned k = 1; k < n_old; ++k) a.a64_system(old_w[k]);
+                a.asm_barrier();
+                ++const_memo_epoch;
+                return true;
+            }
+
+            // Collect non-empty trimmed lines of oldinstr for 1-operand KVM callbacks.
+            const char* lns[6]; unsigned lls[6]; unsigned nl = 0;
+            lp = 0;
+            while (lp < cb.old_n) {
+                unsigned ls = lp;
+                while (lp < cb.old_n && cb.old_s[lp] != '\n') ++lp;
+                const char* ln = cb.old_s + ls; unsigned ll = lp - ls;
+                if (lp < cb.old_n) ++lp;
+                a64_trim_span(ln, ll);
+                if (!ll) continue;
+                if (nl >= 6) return false;
+                lns[nl] = ln; lls[nl] = ll; ++nl;
+            }
+            auto tok_match = [](const char* s, unsigned n, const char* pat) -> bool {
+                unsigned i = 0, j = 0;
+                while (pat[j]) {
+                    if (pat[j] == ' ') {
+                        while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+                        ++j;
+                    } else {
+                        if (i >= n || s[i++] != pat[j++]) return false;
+                    }
+                }
+                while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+                return i == n;
+            };
+
+            bool is_inout = false;
+            n_old = 0;
+            if ((nl == 1 || nl == 2 || nl == 4) && tok_match(lns[0], lls[0], "movz %0 , #0")) {
+                old_w[0] = 0xd2800008u; // movz x8, #0
+                n_old = 1;
+                if (nl >= 2 && tok_match(lns[1], lls[1], "movk %0 , #0 , lsl #16")) {
+                    old_w[1] = 0xf2a00008u; n_old = 2;
+                }
+                if (nl == 4 && n_old == 2 &&
+                    tok_match(lns[2], lls[2], "movk %0 , #0 , lsl #32") &&
+                    tok_match(lns[3], lls[3], "movk %0 , #0 , lsl #48")) {
+                    old_w[2] = 0xf2c00008u; old_w[3] = 0xf2e00008u; n_old = 4;
+                }
+                if (n_old != nl) n_old = 0;
+            } else if (nl == 5 &&
+                       tok_match(lns[0], lls[0], "and %0 , %0 , #1") &&
+                       tok_match(lns[1], lls[1], "ror %0 , %0 , #1") &&
+                       tok_match(lns[2], lls[2], "add %0 , %0 , #0") &&
+                       (tok_match(lns[3], lls[3], "add %0 , %0 , #0 , lsl 12") ||
+                        tok_match(lns[3], lls[3], "add %0 , %0 , #0 , lsl #12")) &&
+                       tok_match(lns[4], lls[4], "ror %0 , %0 , #63")) {
+                old_w[0] = 0x92400108u; // and x8, x8, #1
+                old_w[1] = 0x93c80508u; // ror x8, x8, #1
+                old_w[2] = 0x91000108u; // add x8, x8, #0
+                old_w[3] = 0x91400108u; // add x8, x8, #0, lsl #12
+                old_w[4] = 0x93c8fd08u; // ror x8, x8, #63
+                n_old = 5;
+                is_inout = true;
+            }
             if (!n_old) return false;
-            if (cur.kind() == TK_COLON) {
-                if (!cur.match(TK_COLON) || !cur.match(TK_COLON)) return false;
+            char oc[8];
+            if (!cur.match(TK_COLON)) return false;
+            unsigned on = decode(oc, sizeof(oc));
+            if (is_inout ? !dev_streq_cstr(oc, on, "+r") : !dev_streq_cstr(oc, on, "=r")) return false;
+            if (!cur.match(TK_LPAREN)) return false;
+            unsigned dst_beg = cur.pos;
+            ExprVal dst = gen_addr(depth + 1);
+            unsigned dst_end = cur.pos;
+            const TypeRec& dt = env->types[dst.type_id];
+            if (!dst.is_lval || dst.bit_width || (!ty_is_int(dt) && dt.kind != TY_PTR) ||
+                dt.size != 8 || !cur.match(TK_RPAREN)) return false;
+            if (cur.match(TK_COLON)) {
+                if (cur.pos < cur.end && cur.kind() != TK_COLON) return false;
                 if (cur.match(TK_COLON) && cur.pos < cur.end) {
                     char cl[16];
                     unsigned cln = decode(cl, sizeof(cl));
@@ -8849,22 +9260,21 @@ struct FuncCompilerT {
                 }
             }
             if (cur.pos != cur.end) return false;
-            unsigned base = tu_alloc_asm_text(*env, sizeof(A64JumpSite) + 3);
-            if (base == UINT32_MAX) return false;
-            unsigned id = ((base + 3) & ~3u) + 1;
-            A64JumpSite site{};
-            site.key = (uint32_t)cb_sid;
-            site.pc = UINT32_MAX;
-            site.target = UINT32_MAX;
-            site.capability = cap;
-            site.alt_pc = UINT32_MAX;
-            site.orig_len = (uint8_t)(n_old * 4u);
-            site.alt_len = 0;
-            a64_jump_site(*env, id) = site;
+            unsigned id = alloc_cb_site(n_old);
+            if (!id) return false;
+            int32_t dst_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, dst_slot, RAX);
+            if (is_inout) emit_load(dst.type_id, RAX, 0, dst.addr_space);
             a.asm_barrier();
             a.a64_system(old_w[0], id, 1);
             for (unsigned k = 1; k < n_old; ++k) a.a64_system(old_w[k]);
             a.asm_barrier();
+            a.mov_rm64(RCX, RBP, dst_slot);
+            emit_store(dst.type_id, RCX, 0, dst.addr_space);
+            if (dst_beg + 1 == dst_end && cur.kinds[dst_beg] == TK_IDENT) {
+                int lid = find_local(cur.vals[dst_beg], cur.src + cur.offs[dst_beg], cur.lens[dst_beg]);
+                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+            }
             ++const_memo_epoch;
             return true;
         }
@@ -8887,6 +9297,109 @@ struct FuncCompilerT {
             a64_jump_site(*env, id) = site;
             return id;
         };
+
+        // Case 0: KVM nVHE hyp_spin_lock / hyp_spin_unlock (ARM64_LSE_ATOMIC_INSN).
+        {
+            A64HypSpinAsm hs{};
+            if (hs.parse(text, len)) {
+                A64ExclusiveAsm::Operand args[5];
+                unsigned count = 0, n_out = 0;
+                for (unsigned group = 0; group < 2; ++group) {
+                    if (!cur.match(TK_COLON)) return false;
+                    if (cur.pos < cur.end && cur.kind() != TK_COLON) {
+                        do {
+                            if (count >= 5) return false;
+                            auto& arg = args[count];
+                            arg.name = nullptr; arg.len = 0;
+                            arg.size = decode(arg.constraint, sizeof(arg.constraint));
+                            if (!arg.size || !cur.match(TK_LPAREN)) return false;
+                            arg.begin = cur.pos;
+                            unsigned level = 1;
+                            while (level && cur.pos < cur.end) {
+                                if (cur.kind() == TK_LPAREN) ++level;
+                                if (cur.kind() == TK_RPAREN) --level;
+                                ++cur.pos;
+                            }
+                            arg.end = cur.pos - 1;
+                            if (level || arg.begin >= arg.end) return false;
+                            ++count;
+                        } while (cur.match(TK_COMMA));
+                    }
+                    if (group == 0) n_out = count;
+                }
+                if (!cur.match(TK_COLON)) return false;
+                char cl[16];
+                unsigned cln = decode(cl, sizeof(cl));
+                if (!dev_streq_cstr(cl, cln, "memory") || cur.pos != cur.end) return false;
+
+                auto eval_mem_arg = [&](const A64ExclusiveAsm::Operand& op) -> bool {
+                    cur.pos = op.begin; cur.end = op.end;
+                    ExprVal mv;
+                    if (cur.match(TK_STAR)) {
+                        ExprVal ptr = gen_unary(depth + 1);
+                        const auto& pt = env->types[ty_decay(*env, ptr.type_id)];
+                        if (pt.kind != TY_PTR) return false;
+                        mv = {pt.base, true, 0, 0, env->types[pt.base].addr_space};
+                    } else mv = gen_addr(depth + 1);
+                    return cur.pos == cur.end && !err_code && mv.is_lval && !mv.bit_width;
+                };
+
+                if (hs.kind == A64HypSpinAsm::Unlock) {
+                    if (n_out != 2 || count != 2 ||
+                        !dev_streq_cstr(args[0].constraint, args[0].size, "=Q") ||
+                        !dev_streq_cstr(args[1].constraint, args[1].size, "=&r")) return false;
+                    if (!eval_mem_arg(args[0])) return false;
+                    unsigned id = alloc_alt_site(hs.cap, hs.n_words, hs.alt_words);
+                    if (!id) return false;
+                    a.mov_rr64(RCX, RAX); // x3 = &lock->owner
+                    a.asm_barrier();
+                    a.a64_system(hs.orig_words[0], id, 1);
+                    for (unsigned k = 1; k < hs.n_words; ++k) a.a64_system(hs.orig_words[k]);
+                    a.asm_barrier();
+                    if (args[1].begin + 1 == args[1].end && cur.kinds[args[1].begin] == TK_IDENT) {
+                        int lid = find_local(cur.vals[args[1].begin], cur.src + cur.offs[args[1].begin], cur.lens[args[1].begin]);
+                        if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+                    }
+                    ++const_memo_epoch;
+                    return true;
+                }
+                if (hs.kind == A64HypSpinAsm::Lock) {
+                    if (n_out != 4 || count != 5 ||
+                        !dev_streq_cstr(args[0].constraint, args[0].size, "=&r") ||
+                        !dev_streq_cstr(args[1].constraint, args[1].size, "=&r") ||
+                        !dev_streq_cstr(args[2].constraint, args[2].size, "=&r") ||
+                        !dev_streq_cstr(args[3].constraint, args[3].size, "+Q") ||
+                        !dev_streq_cstr(args[4].constraint, args[4].size, "Q")) return false;
+                    if (!eval_mem_arg(args[3])) return false;
+                    int32_t lock_slot = alloc_stack(8, 8);
+                    a.mov_mr64(RBP, lock_slot, RAX);
+                    if (!eval_mem_arg(args[4])) return false;
+                    unsigned id = alloc_alt_site(hs.cap, hs.n_words, hs.alt_words);
+                    if (!id) return false;
+                    a.mov_rr64(R8, RAX);              // x4 = &lock->owner
+                    a.mov_rm64(RCX, RBP, lock_slot);  // x3 = &lock
+                    a.asm_barrier();
+                    a.a64_system(hs.orig_words[0], id, 1);
+                    for (unsigned k = 1; k < hs.n_words; ++k) a.a64_system(hs.orig_words[k]);
+                    a.a64_system(0x4ac84109u); // eor w9, w8, w8, ror #16
+                    a.a64_system(0x340000c9u); // cbz w9, 3f
+                    a.a64_system(0xd50320bfu); // sevl
+                    a.a64_system(0xd503205fu); // 2: wfe
+                    a.a64_system(0x485ffc8au); // ldaxrh w10, [x4]
+                    a.a64_system(0x4a484149u); // eor w9, w10, w8, lsr #16
+                    a.a64_system(0x35ffffa9u); // cbnz w9, 2b
+                    a.asm_barrier();
+                    for (unsigned oi = 0; oi < 3; ++oi) {
+                        if (args[oi].begin + 1 == args[oi].end && cur.kinds[args[oi].begin] == TK_IDENT) {
+                            int lid = find_local(cur.vals[args[oi].begin], cur.src + cur.offs[args[oi].begin], cur.lens[args[oi].begin]);
+                            if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+                        }
+                    }
+                    ++const_memo_epoch;
+                    return true;
+                }
+            }
+        }
 
         // Case A: Double ALTERNATIVE (__raw_read{b,h,l,q}: nop->dmb osh + ldr->ldar).
         if (pos < len) {
@@ -9152,7 +9665,7 @@ struct FuncCompilerT {
         A64ExtableAsm ex{};
         if (!ex.parse(text, len)) return false;
 
-        auto alloc_ex_site = [&]() -> unsigned {
+        auto alloc_ex_site = [&](uint8_t orig_len = 4) -> unsigned {
             unsigned base = tu_alloc_asm_text(*env, sizeof(A64JumpSite) + 3);
             if (base == UINT32_MAX) return 0;
             unsigned id = ((base + 3) & ~3u) + 1;
@@ -9163,7 +9676,7 @@ struct FuncCompilerT {
             site.target = UINT32_MAX;
             site.capability = 0x40000u | ex.ex_type;
             site.alt_pc = UINT32_MAX;
-            site.orig_len = 4;
+            site.orig_len = orig_len;
             site.alt_len = 0;
             site.alt_words[0] = ex.insn_word;
             a64_jump_site(*env, id) = site;
@@ -9171,6 +9684,45 @@ struct FuncCompilerT {
         };
 
         char oc[8], ic[8];
+        if (ex.kind == A64ExtableAsm::CacheMaint) {
+            if (is_goto) return false;
+            if (!cur.match(TK_COLON) || decode(oc, sizeof(oc)) != 2 ||
+                oc[0] != '=' || oc[1] != 'r' || !cur.match(TK_LPAREN)) return false;
+            unsigned res_beg = cur.pos;
+            ExprVal res_lv = gen_addr(depth + 1);
+            unsigned res_end = cur.pos;
+            const auto& rt = env->types[res_lv.type_id];
+            if (!res_lv.is_lval || res_lv.bit_width || !ty_is_int(rt) || rt.size != 4 ||
+                !cur.match(TK_RPAREN) || !cur.match(TK_COLON)) return false;
+            int32_t res_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, res_slot, RAX);
+            if (decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' || !cur.match(TK_LPAREN)) return false;
+            ExprVal addr = gen_assign(depth + 1);
+            const auto& at = env->types[ty_decay(*env, addr.type_id)];
+            if ((at.kind != TY_PTR && (!ty_is_int(at) || at.size != 8)) || !cur.match(TK_RPAREN))
+                return false;
+            if (cur.match(TK_COLON) && cur.pos < cur.end) {
+                char cl[16];
+                unsigned cn = decode(cl, sizeof(cl));
+                if (!dev_streq_cstr(cl, cn, "memory")) return false;
+            }
+            if (cur.pos != cur.end) return false;
+            unsigned id = alloc_ex_site(8); // 2: is 2 instructions after 1:
+            if (!id) return false;
+            a.mov_rr64(RCX, RAX); // x3 = addr
+            a.asm_barrier();
+            a.a64_system(ex.insn_word, id, 1); // 1: dc/ic/sys ..., x3
+            a.a64_system(0x52800008u);         // mov w8, #0
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, res_slot);
+            emit_store(res_lv.type_id, RCX, 0, res_lv.addr_space);
+            if (res_beg + 1 == res_end && cur.kinds[res_beg] == TK_IDENT) {
+                int lid = find_local(cur.vals[res_beg], cur.src + cur.offs[res_beg], cur.lens[res_beg]);
+                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+            }
+            ++const_memo_epoch;
+            return true;
+        }
         if (ex.kind == A64ExtableAsm::LoadZeroPad) {
             if (is_goto) return false;
             if (!cur.match(TK_COLON) || decode(oc, sizeof(oc)) != 3 ||
@@ -9641,6 +10193,1239 @@ struct FuncCompilerT {
         return true;
     }
 
+    // Linux arm64 runtime_const_{ptr,shift_right_32,mask_32} (arch/arm64/include/asm/runtime-const.h).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_runtime_const(const char* text, unsigned len, int depth, Decoder& decode) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            p = j; return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+
+        if (!take("1:")) return false;
+        unsigned kind = 0; // 1=ptr (4 insns), 2=shift (1 insn), 3=mask (1 insn)
+        if (take("movz") && take("%0") && take(",") && take("#0xcdef") && eol() &&
+            take("movk") && take("%0") && take(",") && take("#0x89ab") && take(",") && take("lsl") && take("#16") && eol() &&
+            take("movk") && take("%0") && take(",") && take("#0x4567") && take(",") && take("lsl") && take("#32") && eol() &&
+            take("movk") && take("%0") && take(",") && take("#0x0123") && take(",") && take("lsl") && take("#48") && eol()) {
+            kind = 1;
+        } else {
+            p = 0; take("1:");
+            if (take("lsr") && take("%w0") && take(",") && take("%w1") && take(",") && take("#12") && eol()) {
+                kind = 2;
+            } else {
+                p = 0; take("1:");
+                if (take("ubfx") && take("%w0") && take(",") && take("%w1") && take(",") &&
+                    take("#0") && take(",") && take("#32") && eol()) {
+                    kind = 3;
+                } else return false;
+            }
+        }
+        if (!take(".pushsection")) return false;
+        hsp();
+        unsigned ss = p;
+        while (p < len && (is_ident_cont_ch((unsigned char)text[p]) || text[p] == '.' || text[p] == '_')) ++p;
+        unsigned sn = p - ss;
+        const char* want_pfx = (kind == 1) ? "runtime_ptr_" : (kind == 2) ? "runtime_shift_" : "runtime_mask_";
+        unsigned pfx_n = (kind == 1) ? 12u : (kind == 2) ? 14u : 13u;
+        if (sn <= pfx_n || !dev_streq(text + ss, pfx_n, want_pfx, pfx_n)) return false;
+        if (!take(",") || !take("\"a\"") || !eol() ||
+            !take(".long") || !take("1b") || !take("-") || !take(".") || !eol() ||
+            !take(".popsection")) return false;
+        while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+        if (p != len) return false;
+
+        char oc[8], ic[8];
+        if (!cur.match(TK_COLON) || decode(oc, sizeof(oc)) != 2 || oc[0] != '=' || oc[1] != 'r' ||
+            !cur.match(TK_LPAREN)) return false;
+        unsigned dst_beg = cur.pos;
+        ExprVal dst = gen_addr(depth + 1);
+        unsigned dst_end = cur.pos;
+        const TypeRec& dt = env->types[dst.type_id];
+        if (!dst.is_lval || dst.bit_width || (!ty_is_int(dt) && dt.kind != TY_PTR) ||
+            dt.size != 8 || !cur.match(TK_RPAREN)) return false;
+        int32_t dst_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, dst_slot, RAX);
+        if (kind != 1) {
+            if (!cur.match(TK_COLON) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                !cur.match(TK_LPAREN)) return false;
+            ExprVal val = gen_assign(depth + 1);
+            const TypeRec& vt = env->types[ty_decay(*env, val.type_id)];
+            if (!ty_is_int(vt) || !cur.match(TK_RPAREN)) return false;
+        }
+        if (cur.pos != cur.end) return false;
+
+        // Store the runtime_* section name in asm_text (never rewound by
+        // k_a64_canonicalize_tu_after_parse, unlike synth_names).
+        uint32_t name_off = tu_alloc_asm_text(*env, sn + 1u);
+        if (name_off == UINT32_MAX) return false;
+        for (unsigned i = 0; i < sn; ++i) env->asm_text[name_off + i] = text[ss + i];
+        env->asm_text[name_off + sn] = '\0';
+        unsigned base = tu_alloc_asm_text(*env, sizeof(A64JumpSite) + 3);
+        if (base == UINT32_MAX) return false;
+        unsigned id = ((base + 3) & ~3u) + 1;
+        A64JumpSite site{};
+        site.key = name_off;
+        site.addend = sn;
+        site.pc = UINT32_MAX;
+        site.target = UINT32_MAX;
+        site.capability = 0x100000u;
+        site.alt_pc = UINT32_MAX;
+        site.orig_len = (kind == 1) ? 16 : 4;
+        site.alt_len = 0;
+        a64_jump_site(*env, id) = site;
+
+        a.asm_barrier();
+        if (kind == 1) {
+            a.a64_system(0xd299bde8u, id, 1); // 1: movz x8, #0xcdef
+            a.a64_system(0xf2b13568u);        // movk x8, #0x89ab, lsl #16
+            a.a64_system(0xf2c8ace8u);        // movk x8, #0x4567, lsl #32
+            a.a64_system(0xf2e02468u);        // movk x8, #0x0123, lsl #48
+        } else if (kind == 2) {
+            a.a64_system(0x530c7d08u, id, 1); // 1: lsr w8, w8, #12
+        } else {
+            a.a64_system(0x53007d08u, id, 1); // 1: ubfx w8, w8, #0, #32 (lsr w8, w8, #0)
+        }
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, dst_slot);
+        emit_store(dst.type_id, RCX, 0, dst.addr_space);
+        if (dst_beg + 1 == dst_end && cur.kinds[dst_beg] == TK_IDENT) {
+            int lid = find_local(cur.vals[dst_beg], cur.src + cur.offs[dst_beg], cur.lens[dst_beg]);
+            if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+        }
+        ++const_memo_epoch;
+        return true;
+    }
+
+    // Linux arm64 __ll_sc_atomic64_dec_if_positive (arch/arm64/include/asm/atomic_ll_sc.h).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_dec_if_pos64(const char* text, unsigned len, int depth, Decoder& decode) {
+        A64DecIfPos64Asm dec{};
+        if (!cur.match(TK_COLON)) return false;
+        unsigned count = 0;
+        do {
+            if (count >= 3) return false;
+            auto& arg = dec.args[count];
+            arg.name = nullptr; arg.len = 0;
+            arg.size = decode(arg.constraint, sizeof(arg.constraint));
+            if (!arg.size || !cur.match(TK_LPAREN)) return false;
+            arg.begin = cur.pos;
+            unsigned level = 1;
+            while (level && cur.pos < cur.end) {
+                if (cur.kind() == TK_LPAREN) ++level;
+                if (cur.kind() == TK_RPAREN) --level;
+                ++cur.pos;
+            }
+            arg.end = cur.pos - 1;
+            if (level || arg.begin >= arg.end) return false;
+            ++count;
+        } while (cur.match(TK_COMMA));
+        if (count != 3) return false;
+        if (!cur.match(TK_COLON) || (cur.pos < cur.end && cur.kind() != TK_COLON)) return false;
+        bool cc = false, mem = false;
+        if (cur.match(TK_COLON) && cur.pos < cur.end) {
+            do {
+                char cl[16];
+                unsigned cn = decode(cl, sizeof(cl));
+                if (dev_streq_cstr(cl, cn, "cc")) cc = true;
+                else if (dev_streq_cstr(cl, cn, "memory")) mem = true;
+                else return false;
+            } while (cur.match(TK_COMMA));
+        }
+        if (cur.pos != cur.end || !cc || !mem || !dec.parse(text, len)) return false;
+
+        auto eval_out = [&](const A64ExclusiveAsm::Operand& op, ExprVal& out_v) -> bool {
+            cur.pos = op.begin; cur.end = op.end;
+            out_v = gen_addr(depth + 1);
+            const auto& ot = env->types[out_v.type_id];
+            return cur.pos == cur.end && !err_code && out_v.is_lval && !out_v.bit_width &&
+                   ty_is_int(ot) && ot.size == 8;
+        };
+        ExprVal res_v{}, tmp_v{}, mem_v{};
+        if (!eval_out(dec.args[0], res_v)) return false;
+        int32_t res_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, res_slot, RAX);
+        if (!eval_out(dec.args[1], tmp_v)) return false;
+        int32_t tmp_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, tmp_slot, RAX);
+        cur.pos = dec.args[2].begin; cur.end = dec.args[2].end;
+        mem_v = gen_addr(depth + 1);
+        const auto& mt = env->types[mem_v.type_id];
+        if (cur.pos != cur.end || err_code || !mem_v.is_lval || mem_v.bit_width ||
+            !ty_is_int(mt) || mt.size != 8) return false;
+        a.mov_rr64(RCX, RAX); // x3 = &v->counter
+        a.asm_barrier();
+        dec.assemble(a);
+        a.a64_system(0xaa0903eau); // mov x10, x9 (preserve tmp across store)
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, res_slot);
+        emit_store(res_v.type_id, RCX, 0, res_v.addr_space);
+        a.mov_rr64(RAX, R10);
+        a.mov_rm64(RCX, RBP, tmp_slot);
+        emit_store(tmp_v.type_id, RCX, 0, tmp_v.addr_space);
+        for (unsigned oi = 0; oi < 2; ++oi) {
+            if (dec.args[oi].begin + 1 == dec.args[oi].end && cur.kinds[dec.args[oi].begin] == TK_IDENT) {
+                int lid = find_local(cur.vals[dec.args[oi].begin], cur.src + cur.offs[dec.args[oi].begin], cur.lens[dec.args[oi].begin]);
+                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+            }
+        }
+        ++const_memo_epoch;
+        return true;
+    }
+
+    // Linux arm64 __ll_sc__cmpxchg128[_mb] (arch/arm64/include/asm/atomic_ll_sc.h).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_cmpxchg128(const char* text, unsigned len, int depth, Decoder& decode) {
+        A64Cmpxchg128Asm cx{};
+        unsigned count = 0;
+        for (unsigned group = 0; group < 2; ++group) {
+            if (!cur.match(TK_COLON)) return false;
+            do {
+                if (count >= 8) return false;
+                auto& arg = cx.args[count];
+                arg.name = nullptr; arg.len = 0;
+                if (cur.match(TK_LBRACK)) {
+                    if (cur.kind() != TK_IDENT) return false;
+                    arg.name = cur.tok_str(); arg.len = cur.tok_len();
+                    ++cur.pos;
+                    if (!cur.match(TK_RBRACK)) return false;
+                }
+                arg.size = decode(arg.constraint, sizeof(arg.constraint));
+                if (!arg.size || !cur.match(TK_LPAREN)) return false;
+                arg.begin = cur.pos;
+                unsigned level = 1;
+                while (level && cur.pos < cur.end) {
+                    if (cur.kind() == TK_LPAREN) ++level;
+                    if (cur.kind() == TK_RPAREN) --level;
+                    ++cur.pos;
+                }
+                arg.end = cur.pos - 1;
+                if (level || arg.begin >= arg.end) return false;
+                ++count;
+            } while (cur.match(TK_COMMA));
+            if (group == 0 && count != 4) return false;
+        }
+        if (count != 8) return false;
+        bool cc = false, mem = false;
+        if (cur.match(TK_COLON) && cur.pos < cur.end) {
+            do {
+                char cl[16];
+                unsigned cn = decode(cl, sizeof(cl));
+                if (dev_streq_cstr(cl, cn, "cc")) cc = true;
+                else if (dev_streq_cstr(cl, cn, "memory")) mem = true;
+                else return false;
+            } while (cur.match(TK_COMMA));
+        }
+        if (cur.pos != cur.end || !cc || !cx.parse(text, len, mem)) return false;
+
+        cur.pos = cx.args[0].begin; cur.end = cx.args[0].end;
+        ExprVal mv;
+        if (cur.match(TK_STAR)) {
+            ExprVal ptr = gen_unary(depth + 1);
+            const auto& pt = env->types[ty_decay(*env, ptr.type_id)];
+            if (pt.kind != TY_PTR) return false;
+            mv = {pt.base, true, 0, 0, env->types[pt.base].addr_space};
+        } else mv = gen_addr(depth + 1);
+        if (cur.pos != cur.end || err_code || !mv.is_lval || mv.bit_width || env->types[mv.type_id].size != 16)
+            return false;
+        int32_t v_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, v_slot, RAX);
+
+        ExprVal out_v[3];
+        int32_t out_slot[3];
+        for (unsigned i = 0; i < 3; ++i) {
+            cur.pos = cx.args[1 + i].begin; cur.end = cx.args[1 + i].end;
+            out_v[i] = gen_addr(depth + 1);
+            const auto& ot = env->types[out_v[i].type_id];
+            if (cur.pos != cur.end || err_code || !out_v[i].is_lval || out_v[i].bit_width ||
+                !ty_is_int(ot) || (i < 2 ? ot.size != 8 : (ot.size != 4 && ot.size != 8)))
+                return false;
+            out_slot[i] = alloc_stack(8, 8);
+            a.mov_mr64(RBP, out_slot[i], RAX);
+        }
+        int32_t in_slot[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            cur.pos = cx.args[4 + i].begin; cur.end = cx.args[4 + i].end;
+            ExprVal iv = gen_assign(depth + 1);
+            const auto& it = env->types[ty_decay(*env, iv.type_id)];
+            if (cur.pos != cur.end || err_code || !ty_is_int(it) || it.size != 8) return false;
+            in_slot[i] = alloc_stack(8, 8);
+            a.mov_mr64(RBP, in_slot[i], RAX);
+        }
+
+        // Load in safe order: x14 (nh), x13 (nl), x12 (oh), x11 (ol), x3 (&v).
+        // Aligned RBP loads only ever touch x12 (if disp > 255), so load x12 last among x12..x14,
+        // and load x3/x11 before x12 so large disp on x3/x11 cannot clobber x12.
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, v_slot);      // x3 = &v
+        a.mov_rm64(R11, RBP, in_slot[0]);  // x11 = ol
+        a.mov_rm64(RAX, RBP, in_slot[3]);  // x8 = nh
+        a.a64_system(0xaa0803eeu);         // mov x14, x8
+        a.mov_rm64(RAX, RBP, in_slot[2]);  // x8 = nl
+        a.a64_system(0xaa0803edu);         // mov x13, x8
+        a.mov_rm64(RAX, RBP, in_slot[1]);  // x8 = oh
+        a.a64_system(0xaa0803ecu);         // mov x12, x8
+        cx.assemble(a);                    // outputs: x8=rl, x9=rh, w10=tmp
+        a.a64_system(0xaa0903ebu);         // mov x11, x9 (rh)
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, out_slot[0]);
+        emit_store(out_v[0].type_id, RCX, 0, out_v[0].addr_space);
+        a.mov_rr64(RAX, R11);
+        a.mov_rm64(RCX, RBP, out_slot[1]);
+        emit_store(out_v[1].type_id, RCX, 0, out_v[1].addr_space);
+        a.mov_rr32(RAX, R10);
+        a.mov_rm64(RCX, RBP, out_slot[2]);
+        emit_store(out_v[2].type_id, RCX, 0, out_v[2].addr_space);
+        for (unsigned oi = 1; oi <= 3; ++oi) {
+            if (cx.args[oi].begin + 1 == cx.args[oi].end && cur.kinds[cx.args[oi].begin] == TK_IDENT) {
+                int lid = find_local(cur.vals[cx.args[oi].begin], cur.src + cur.offs[cx.args[oi].begin], cur.lens[cx.args[oi].begin]);
+                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+            }
+        }
+        ++const_memo_epoch;
+        return true;
+    }
+
+    // Linux arm64 futex LL/SC and FEAT_LSUI templates (arch/arm64/include/asm/futex.h).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_futex(const char* text, unsigned len, int depth, Decoder& decode) {
+        A64FutexAsm fx{};
+        unsigned count = 0;
+        for (unsigned group = 0; group < 2; ++group) {
+            if (!cur.match(TK_COLON)) return false;
+            do {
+                if (count >= 8) return false;
+                auto& arg = fx.args[count];
+                arg.name = nullptr; arg.len = 0;
+                if (cur.match(TK_LBRACK)) {
+                    if (cur.kind() != TK_IDENT) return false;
+                    arg.name = cur.tok_str(); arg.len = cur.tok_len();
+                    ++cur.pos;
+                    if (!cur.match(TK_RBRACK)) return false;
+                }
+                arg.size = decode(arg.constraint, sizeof(arg.constraint));
+                if (!arg.size || !cur.match(TK_LPAREN)) return false;
+                arg.begin = cur.pos;
+                unsigned level = 1;
+                while (level && cur.pos < cur.end) {
+                    if (cur.kind() == TK_LPAREN) ++level;
+                    if (cur.kind() == TK_RPAREN) --level;
+                    ++cur.pos;
+                }
+                arg.end = cur.pos - 1;
+                if (level || arg.begin >= arg.end) return false;
+                ++count;
+            } while (cur.match(TK_COMMA));
+            if (group == 0) fx.outputs = count;
+            else fx.inputs = count - fx.outputs;
+        }
+        if (!cur.match(TK_COLON)) return false;
+        char cl[16];
+        unsigned cln = decode(cl, sizeof(cl));
+        if (!dev_streq_cstr(cl, cln, "memory") || cur.pos != cur.end) return false;
+        if (!fx.parse(text, len)) return false;
+
+        auto alloc_fx_ex = [&](uint16_t ex_type, uint8_t fixup_bytes) -> unsigned {
+            unsigned base = tu_alloc_asm_text(*env, sizeof(A64JumpSite) + 3);
+            if (base == UINT32_MAX) return 0;
+            unsigned id = ((base + 3) & ~3u) + 1;
+            A64JumpSite site{};
+            site.key = UINT32_MAX;
+            site.addend = (8u << 0) | (31u << 5); // err = w8, zero = wzr
+            site.pc = UINT32_MAX;
+            site.target = UINT32_MAX;
+            site.capability = 0x40000u | ex_type;
+            site.alt_pc = UINT32_MAX;
+            site.orig_len = fixup_bytes;
+            site.alt_len = 0;
+            a64_jump_site(*env, id) = site;
+            return id;
+        };
+        auto eval_mem = [&](const A64ExclusiveAsm::Operand& op, unsigned want_sz) -> bool {
+            cur.pos = op.begin; cur.end = op.end;
+            ExprVal mv;
+            if (cur.match(TK_STAR)) {
+                ExprVal ptr = gen_unary(depth + 1);
+                const auto& pt = env->types[ty_decay(*env, ptr.type_id)];
+                if (pt.kind != TY_PTR) return false;
+                mv = {pt.base, true, 0, 0, env->types[pt.base].addr_space};
+            } else mv = gen_addr(depth + 1);
+            const auto& mt = env->types[mv.type_id];
+            return cur.pos == cur.end && !err_code && mv.is_lval && !mv.bit_width &&
+                   ty_is_int(mt) && mt.size == want_sz;
+        };
+        auto eval_lval = [&](const A64ExclusiveAsm::Operand& op, unsigned want_sz, ExprVal& ov) -> bool {
+            cur.pos = op.begin; cur.end = op.end;
+            ov = gen_addr(depth + 1);
+            const auto& ot = env->types[ov.type_id];
+            return cur.pos == cur.end && !err_code && ov.is_lval && !ov.bit_width &&
+                   ty_is_int(ot) && ot.size == want_sz;
+        };
+        auto eval_rval = [&](const A64ExclusiveAsm::Operand& op, unsigned max_sz) -> bool {
+            cur.pos = op.begin; cur.end = op.end;
+            ExprVal iv = gen_assign(depth + 1);
+            const auto& it = env->types[ty_decay(*env, iv.type_id)];
+            return cur.pos == cur.end && !err_code && ty_is_int(it) && it.size <= max_sz;
+        };
+        auto inval_out = [&](unsigned idx) {
+            if (fx.args[idx].begin + 1 == fx.args[idx].end && cur.kinds[fx.args[idx].begin] == TK_IDENT) {
+                int lid = find_local(cur.vals[fx.args[idx].begin], cur.src + cur.offs[fx.args[idx].begin], cur.lens[fx.args[idx].begin]);
+                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+            }
+        };
+
+        if (fx.kind == A64FutexAsm::LsuiSwapDesc) {
+            ExprVal old_lv{}, ret_lv{};
+            if (!eval_lval(fx.args[0], 8, old_lv)) return false;
+            int32_t old_addr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, old_addr_slot, RAX);
+            emit_load(old_lv.type_id, RAX, 0, old_lv.addr_space);
+            int32_t old_val_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, old_val_slot, RAX);
+            if (!eval_mem(fx.args[1], 8)) return false;
+            int32_t addr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, addr_slot, RAX);
+            if (!eval_lval(fx.args[2], 4, ret_lv)) return false;
+            int32_t ret_addr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, ret_addr_slot, RAX);
+            emit_load(ret_lv.type_id, RAX, 0, ret_lv.addr_space);
+            int32_t ret_val_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, ret_val_slot, RAX);
+            if (!eval_rval(fx.args[3], 8)) return false;
+            int32_t new_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, new_slot, RAX);
+            unsigned id = alloc_fx_ex(fx.ex_type1, 4);
+            if (!id) return false;
+
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, addr_slot);    // x3 = addr
+            a.mov_rm64(R10, RBP, old_val_slot); // x10 = old
+            a.mov_rm64(R11, RBP, new_slot);     // x11 = new
+            a.mov_rm32(RAX, RBP, ret_val_slot); // w8 = ret
+            a.a64_system(fx.insn_word, id, 1);  // 1: cast/cas x10, x11, [x3]; 2:
+            a.mov_mr64(RBP, old_val_slot, R10);
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, ret_addr_slot);
+            emit_store(ret_lv.type_id, RCX, 0, ret_lv.addr_space);
+            a.mov_rm64(RAX, RBP, old_val_slot);
+            a.mov_rm64(RCX, RBP, old_addr_slot);
+            emit_store(old_lv.type_id, RCX, 0, old_lv.addr_space);
+            inval_out(0); inval_out(2);
+            ++const_memo_epoch;
+            return true;
+        }
+
+        if (fx.kind == A64FutexAsm::LlscSwapDesc) {
+            ExprVal ret_lv{}, tmp_lv{};
+            if (!eval_lval(fx.args[0], 4, ret_lv)) return false;
+            int32_t ret_addr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, ret_addr_slot, RAX);
+            emit_load(ret_lv.type_id, RAX, 0, ret_lv.addr_space);
+            int32_t ret_val_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, ret_val_slot, RAX);
+            if (!eval_mem(fx.args[1], 8)) return false;
+            int32_t addr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, addr_slot, RAX);
+            if (!eval_lval(fx.args[2], 8, tmp_lv)) return false;
+            int32_t tmp_addr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, tmp_addr_slot, RAX);
+            if (!eval_rval(fx.args[3], 8)) return false;
+            int32_t old_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, old_slot, RAX);
+            if (!eval_rval(fx.args[4], 8)) return false;
+            int32_t new_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, new_slot, RAX);
+            unsigned id1 = alloc_fx_ex(fx.ex_type1, 16);
+            unsigned id2 = alloc_fx_ex(fx.ex_type2, 4);
+            if (!id1 || !id2) return false;
+
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, addr_slot);    // x3 = addr
+            a.mov_rm64(R11, RBP, old_slot);     // x11 = old
+            a.mov_rm64(RDX, RBP, new_slot);     // x2 = new
+            a.mov_rm32(RAX, RBP, ret_val_slot); // w8 = ret
+            a.a64_system(0xf9800071u);          // prfm pstl1strm, [x3]
+            a.a64_system(0xc85f7c6au, id1, 1);  // 1: ldxr x10, [x3]
+            a.a64_system(0xcb0b014au);          // sub x10, x10, x11
+            a.a64_system(0xb500004au);          // cbnz x10, 3f (+8)
+            a.a64_system(0xc808fc62u, id2, 1);  // 2: stlxr w8, x2, [x3]
+            a.mov_mr64(RBP, old_slot, R10);     // save tmp
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, ret_addr_slot);
+            emit_store(ret_lv.type_id, RCX, 0, ret_lv.addr_space);
+            a.mov_rm64(RAX, RBP, old_slot);
+            a.mov_rm64(RCX, RBP, tmp_addr_slot);
+            emit_store(tmp_lv.type_id, RCX, 0, tmp_lv.addr_space);
+            inval_out(0); inval_out(2);
+            ++const_memo_epoch;
+            return true;
+        }
+
+        if (fx.kind == A64FutexAsm::LsuiOp || fx.kind == A64FutexAsm::LsuiCas64) {
+            bool is64 = (fx.kind == A64FutexAsm::LsuiCas64);
+            unsigned w = is64 ? 8u : 4u;
+            ExprVal ret_lv{}, old_lv{};
+            if (!eval_lval(fx.args[0], 4, ret_lv)) return false;
+            int32_t ret_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, ret_slot, RAX);
+            if (!eval_mem(fx.args[1], w)) return false;
+            int32_t uaddr_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, uaddr_slot, RAX);
+            if (!eval_lval(fx.args[2], w, old_lv)) return false;
+            int32_t old_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, old_slot, RAX);
+            if (!eval_rval(fx.args[3], w)) return false;
+            int32_t in_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, in_slot, RAX);
+            unsigned id = alloc_fx_ex(fx.ex_type1, 4);
+            if (!id) return false;
+
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, uaddr_slot); // x3 = uaddr
+            if (is64) {
+                a.mov_rm64(R11, RBP, in_slot); // x11 = newval
+                a.mov_rm64(R10, RBP, old_slot);
+                emit_load(old_lv.type_id, R10, 0, old_lv.addr_space);
+                a.mov_rr64(R10, RAX);          // x10 = *oldval
+            } else {
+                a.mov_rm32(R10, RBP, in_slot); // w10 = oparg
+            }
+            a.mov_rm64(R8, RBP, ret_slot);
+            emit_load(ret_lv.type_id, R8, 0, ret_lv.addr_space); // w8 = ret
+            a.a64_system(fx.insn_word, id, 1); // 1: ldt*al / casalt; 2:
+            a.asm_barrier();
+            a.mov_rm64(RCX, RBP, ret_slot);
+            emit_store(ret_lv.type_id, RCX, 0, ret_lv.addr_space);
+            a.mov_rr64(RAX, is64 ? R10 : R11);
+            a.mov_rm64(RCX, RBP, old_slot);
+            emit_store(old_lv.type_id, RCX, 0, old_lv.addr_space);
+            inval_out(0); inval_out(2);
+            ++const_memo_epoch;
+            return true;
+        }
+
+        // LLSC_FUTEX_ATOMIC_OP / __llsc_futex_cmpxchg
+        bool is_cas = (fx.kind == A64FutexAsm::LlscCmpxchg);
+        ExprVal ret_lv{}, old_lv{}, loops_lv{};
+        if (!eval_lval(fx.args[0], 4, ret_lv)) return false;
+        int32_t ret_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, ret_slot, RAX);
+        if (!eval_lval(fx.args[1], 4, old_lv)) return false;
+        int32_t old_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, old_slot, RAX);
+        if (!eval_mem(fx.args[2], 4)) return false;
+        int32_t uaddr_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, uaddr_slot, RAX);
+        if (!eval_lval(fx.args[4], 4, loops_lv)) return false;
+        int32_t loops_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, loops_slot, RAX);
+        if (!eval_rval(fx.args[5], 8)) return false;
+        int32_t in0_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, in0_slot, RAX);
+        if (!eval_rval(fx.args[6], 8)) return false;
+        int32_t in1_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, in1_slot, RAX);
+        int32_t in2_slot = 0;
+        if (is_cas) {
+            if (!eval_rval(fx.args[7], 8)) return false;
+            in2_slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, in2_slot, RAX);
+        }
+        unsigned id1 = alloc_fx_ex(fx.ex_type1, is_cas ? 36 : 28);
+        unsigned id2 = alloc_fx_ex(fx.ex_type2, is_cas ? 24 : 20);
+        if (!id1 || !id2) return false;
+
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, uaddr_slot); // x3 = uaddr
+        a.mov_rm32(R8, RBP, in0_slot);    // w4 = oparg / oldval
+        a.mov_rm32(R9, RBP, in1_slot);    // w5 = err / newval
+        if (is_cas) a.mov_rm32(RSI, RBP, in2_slot); // w1 = err
+        a.mov_rm64(R11, RBP, loops_slot);
+        emit_load(loops_lv.type_id, R11, 0, loops_lv.addr_space);
+        a.mov_rr32(R11, RAX);             // w11 = loops
+        if (is_cas) {
+            a.mov_rm64(R10, RBP, ret_slot);
+            emit_load(ret_lv.type_id, R10, 0, ret_lv.addr_space); // w8 = ret
+        }
+        a.a64_system(0xf9800071u);             // prfm pstl1strm, [x3]
+        a.a64_system(0x885f7c6au, id1, 1);     // 1: ldxr w10, [x3]
+        if (!is_cas) {
+            a.a64_system(fx.insn_word);        // add/orr/and/eor/mov w9, ...
+            a.a64_system(0x8808fc69u, id2, 1); // 2: stlxr w8, w9, [x3]
+            a.a64_system(0x34000088u);         // cbz w8, 3f
+            a.a64_system(0x4b08016bu);         // sub w11, w11, w8
+            a.a64_system(0x35ffff6bu);         // cbnz w11, 1b
+            a.a64_system(0x2a0503e8u);         // mov w8, w5
+            a.a64_system(0xd5033bbfu);         // 3: dmb ish
+        } else {
+            a.a64_system(0x4a040149u);         // eor w9, w10, w4
+            a.a64_system(0x350000e9u);         // cbnz w9, 4f
+            a.a64_system(0x8809fc65u, id2, 1); // 2: stlxr w9, w5, [x3]
+            a.a64_system(0x34000089u);         // cbz w9, 3f
+            a.a64_system(0x4b09016bu);         // sub w11, w11, w9
+            a.a64_system(0x35ffff4bu);         // cbnz w11, 1b
+            a.a64_system(0x2a0103e8u);         // mov w8, w1
+            a.a64_system(0xd5033bbfu);         // 3: dmb ish
+        }
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, ret_slot);
+        emit_store(ret_lv.type_id, RCX, 0, ret_lv.addr_space);
+        a.mov_rr32(RAX, R10);
+        a.mov_rm64(RCX, RBP, old_slot);
+        emit_store(old_lv.type_id, RCX, 0, old_lv.addr_space);
+        a.mov_rr32(RAX, R11);
+        a.mov_rm64(RCX, RBP, loops_slot);
+        emit_store(loops_lv.type_id, RCX, 0, loops_lv.addr_space);
+        inval_out(0); inval_out(1); inval_out(3); inval_out(4);
+        ++const_memo_epoch;
+        return true;
+    }
+
+    // Linux arm64 FPSIMD / SVE register save/restore/flush templates (arch/arm64/include/asm/fpsimd.h).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_fpsimd_sve(const char* text, unsigned len, int depth, Decoder& decode) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            p = j; return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+        auto skip_tail = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p; return p == len; };
+        auto skip_balanced_arg = [&]() -> bool {
+            if (!cur.match(TK_LPAREN)) return false;
+            unsigned lv = 1;
+            while (lv && cur.pos < cur.end) {
+                if (cur.kind() == TK_LPAREN) ++lv;
+                if (cur.kind() == TK_RPAREN) --lv;
+                ++cur.pos;
+            }
+            return lv == 0;
+        };
+
+        // 1. __FPSIMD_PREAMBLE: `.arch_extension fp\n .arch_extension simd\n`
+        if (take(".arch_extension") && take("fp") && eol() &&
+            take(".arch_extension") && take("simd") && eol()) {
+            unsigned body = p;
+            // 1a. fpsimd_save_vregs / fpsimd_load_vregs: 16 lines of stp/ldp q{2k}, q{2k+1}, [%[vregs], #16 * {2k}]
+            bool is_save = take("stp");
+            bool is_load = !is_save && take("ldp");
+            if (is_save || is_load) {
+                p = body;
+                bool ok = true;
+                for (unsigned k = 0; k < 16 && ok; ++k) {
+                    char buf[40];
+                    unsigned q0 = 2u * k, q1 = 2u * k + 1u;
+                    if (!take(is_save ? "stp" : "ldp")) { ok = false; break; }
+                    auto take_q = [&](unsigned q) {
+                        hsp();
+                        if (p >= len || text[p++] != 'q') return false;
+                        if (q >= 10) { if (p >= len || text[p++] != (char)('0' + q / 10)) return false; }
+                        return p < len && text[p++] == (char)('0' + q % 10);
+                    };
+                    auto take_u = [&](unsigned v) {
+                        hsp();
+                        if (v >= 10) { if (p >= len || text[p++] != (char)('0' + v / 10)) return false; }
+                        return p < len && text[p++] == (char)('0' + v % 10);
+                    };
+                    (void)buf;
+                    if (!take_q(q0) || !take(",") || !take_q(q1) || !take(",") ||
+                        !take("[%[vregs]") || !take(",") || !take("#16") || !take("*") ||
+                        !take_u(q0) || !take("]")) { ok = false; break; }
+                    if (k < 15 && !eol()) { ok = false; break; }
+                }
+                if (ok && skip_tail()) {
+                    char cc[8];
+                    if (is_save) {
+                        if (!cur.match(TK_COLON) || decode(cc, sizeof(cc)) != 2 || cc[0] != '=' || cc[1] != 'Q' ||
+                            !skip_balanced_arg() || !cur.match(TK_COLON)) return false;
+                    } else {
+                        if (!cur.match(TK_COLON) || !cur.match(TK_COLON) ||
+                            decode(cc, sizeof(cc)) != 1 || cc[0] != 'Q' ||
+                            !skip_balanced_arg() || !cur.match(TK_COMMA)) return false;
+                    }
+                    if (!cur.match(TK_LBRACK) || cur.kind() != TK_IDENT ||
+                        cur.tok_val() != decl_fnv1a_cstr("vregs") || (++cur.pos, !cur.match(TK_RBRACK)) ||
+                        decode(cc, sizeof(cc)) != 1 || cc[0] != 'r' || !cur.match(TK_LPAREN)) return false;
+                    ExprVal ptr = gen_assign(depth + 1);
+                    const TypeRec& pt = env->types[ty_decay(*env, ptr.type_id)];
+                    if ((pt.kind != TY_PTR && (!ty_is_int(pt) || pt.size != 8)) || !cur.match(TK_RPAREN)) return false;
+                    if (cur.match(TK_COLON) && cur.pos < cur.end) {
+                        char cl[16];
+                        unsigned cn = decode(cl, sizeof(cl));
+                        if (!dev_streq_cstr(cl, cn, "memory")) return false;
+                    }
+                    if (cur.pos != cur.end) return false;
+                    a.mov_rr64(RCX, RAX); // x3 = vregs
+                    a.asm_barrier();
+                    uint32_t base_op = is_save ? 0xad000060u : 0xad400060u;
+                    for (unsigned k = 0; k < 16; ++k) {
+                        a.a64_system(base_op | ((2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
+                    }
+                    a.asm_barrier();
+                    ++const_memo_epoch;
+                    return true;
+                }
+                return false;
+            }
+            // 1b. sve_flush_live (part 1): `.irp n,0..31\n mov v\n\().16b, v\n\().16b\n .endr`
+            p = body;
+            if (take(".irp") && take("n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31") &&
+                eol() && take("mov") && take("v\\n\\().16b") && take(",") && take("v\\n\\().16b") &&
+                eol() && take(".endr") && skip_tail() && cur.pos == cur.end) {
+                a.asm_barrier();
+                for (unsigned n = 0; n < 32; ++n)
+                    a.a64_system(0x4ea01c00u | (n << 16) | (n << 5) | n);
+                a.asm_barrier();
+                return true;
+            }
+            return false;
+        }
+
+        // 2. __SME_PREAMBLE: `.arch_extension sme\n` (sme_get_vl, __sme_save_za, __sme_load_za)
+        p = 0;
+        if (take(".arch_extension") && take("sme") && eol()) {
+            unsigned body = p;
+            // 2a. sme_get_vl: `rdsvl %x[vl], #1`
+            if (take("rdsvl") && take("%x[vl]") && take(",") && take("#1") && skip_tail()) {
+                char oc[8];
+                if (!cur.match(TK_COLON) || !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT ||
+                    cur.tok_val() != decl_fnv1a_cstr("vl") || (++cur.pos, !cur.match(TK_RBRACK)) ||
+                    decode(oc, sizeof(oc)) != 2 || oc[0] != '=' || oc[1] != 'r' || !cur.match(TK_LPAREN))
+                    return false;
+                unsigned dst_beg = cur.pos;
+                ExprVal dst = gen_addr(depth + 1);
+                unsigned dst_end = cur.pos;
+                const TypeRec& dt = env->types[dst.type_id];
+                if (!dst.is_lval || dst.bit_width || !ty_is_int(dt) || (dt.size != 4 && dt.size != 8) ||
+                    !cur.match(TK_RPAREN) || cur.pos != cur.end) return false;
+                a.mov_rr64(RCX, RAX);
+                a.asm_barrier();
+                a.a64_system(0x04bf5828u); // rdsvl x8, #1
+                a.asm_barrier();
+                emit_store(dst.type_id, RCX, 0, dst.addr_space);
+                if (dst_beg + 1 == dst_end && cur.kinds[dst_beg] == TK_IDENT) {
+                    int lid = find_local(cur.vals[dst_beg], cur.src + cur.offs[dst_beg], cur.lens[dst_beg]);
+                    if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+                }
+                ++const_memo_epoch;
+                return true;
+            }
+            // 2b. __sme_save_za / __sme_load_za: `str/ldr za[%w[v], #0], [%[pav]]`
+            p = body;
+            bool is_st = take("str");
+            bool is_ld = !is_st && take("ldr");
+            if ((is_st || is_ld) && take("za[%w[v]") && take(",") && take("#0]") && take(",") &&
+                take("[%[pav]]") && skip_tail()) {
+                char ic[8], cl[16];
+                if (!cur.match(TK_COLON) || !cur.match(TK_COLON) ||
+                    !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("v") ||
+                    (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                    !cur.match(TK_LPAREN)) return false;
+                ExprVal vv = gen_assign(depth + 1);
+                if (!ty_is_int(env->types[ty_decay(*env, vv.type_id)]) || !cur.match(TK_RPAREN) ||
+                    !cur.match(TK_COMMA)) return false;
+                int32_t v_slot = alloc_stack(8, 8);
+                a.mov_mr64(RBP, v_slot, RAX);
+                if (!cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("pav") ||
+                    (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                    !cur.match(TK_LPAREN)) return false;
+                ExprVal pv = gen_assign(depth + 1);
+                const TypeRec& pt = env->types[ty_decay(*env, pv.type_id)];
+                if ((pt.kind != TY_PTR && (!ty_is_int(pt) || pt.size != 8)) || !cur.match(TK_RPAREN) ||
+                    !cur.match(TK_COLON) || decode(cl, sizeof(cl)) != 6 || !dev_streq_cstr(cl, 6, "memory") ||
+                    cur.pos != cur.end) return false;
+                int32_t p_slot = alloc_stack(8, 8);
+                a.mov_mr64(RBP, p_slot, RAX);
+                // Load pav -> x3 first, then v -> x8 -> w12 (so large RBP disp on pav cannot clobber w12).
+                a.asm_barrier();
+                a.mov_rm64(RCX, RBP, p_slot);           // x3 = pav
+                a.mov_rm64(RAX, RBP, v_slot);           // w8 = v
+                a.a64_system(0x2a0803ecu);              // mov w12, w8
+                a.a64_system(is_st ? 0xe1200060u : 0xe1000060u); // str/ldr za[w12, #0], [x3]
+                a.asm_barrier();
+                return true;
+            }
+            return false;
+        }
+
+        // 3. __SVE_PREAMBLE: `.arch_extension sve\n`
+        p = 0;
+        if (!take(".arch_extension") || !take("sve") || !eol()) return false;
+        unsigned body = p;
+        // 2a. sve_get_vl: `rdvl %x[vl], #1`
+        if (take("rdvl") && take("%x[vl]") && take(",") && take("#1") && skip_tail()) {
+            char oc[8];
+            if (!cur.match(TK_COLON) || !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT ||
+                cur.tok_val() != decl_fnv1a_cstr("vl") || (++cur.pos, !cur.match(TK_RBRACK)) ||
+                decode(oc, sizeof(oc)) != 2 || oc[0] != '=' || oc[1] != 'r' || !cur.match(TK_LPAREN))
+                return false;
+            unsigned dst_beg = cur.pos;
+            ExprVal dst = gen_addr(depth + 1);
+            unsigned dst_end = cur.pos;
+            const TypeRec& dt = env->types[dst.type_id];
+            if (!dst.is_lval || dst.bit_width || !ty_is_int(dt) || (dt.size != 4 && dt.size != 8) ||
+                !cur.match(TK_RPAREN) || cur.pos != cur.end) return false;
+            a.mov_rr64(RCX, RAX);
+            a.asm_barrier();
+            a.a64_system(0x04bf5028u); // rdvl x8, #1
+            a.asm_barrier();
+            emit_store(dst.type_id, RCX, 0, dst.addr_space);
+            if (dst_beg + 1 == dst_end && cur.kinds[dst_beg] == TK_IDENT) {
+                int lid = find_local(cur.vals[dst_beg], cur.src + cur.offs[dst_beg], cur.lens[dst_beg]);
+                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+            }
+            ++const_memo_epoch;
+            return true;
+        }
+        // 2b. __sve_{save,load}_z: `.irp n,0..31\n str/ldr z\n, [%[zregs], #\n, MUL VL]\n .endr`
+        p = body;
+        if (take(".irp") && take("n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31") && eol()) {
+            bool is_st = take("str");
+            bool is_ld = !is_st && take("ldr");
+            if ((is_st || is_ld) && take("z\\n") && take(",") && take("[%[zregs]") && take(",") &&
+                take("#\\n") && take(",") && take("MUL") && take("VL]") && eol() && take(".endr") && skip_tail()) {
+                char ic[8], cl[16];
+                if (!cur.match(TK_COLON) || !cur.match(TK_COLON) || !cur.match(TK_LBRACK) ||
+                    cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("zregs") ||
+                    (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                    !cur.match(TK_LPAREN)) return false;
+                ExprVal ptr = gen_assign(depth + 1);
+                const TypeRec& pt = env->types[ty_decay(*env, ptr.type_id)];
+                if ((pt.kind != TY_PTR && (!ty_is_int(pt) || pt.size != 8)) || !cur.match(TK_RPAREN) ||
+                    !cur.match(TK_COLON) || decode(cl, sizeof(cl)) != 6 || !dev_streq_cstr(cl, 6, "memory") ||
+                    cur.pos != cur.end) return false;
+                a.mov_rr64(RCX, RAX);
+                a.asm_barrier();
+                uint32_t base_op = is_st ? 0xe5804060u : 0x85804060u;
+                for (unsigned n = 0; n < 32; ++n)
+                    a.a64_system(base_op | (((n >> 3) & 3u) << 16) | ((n & 7u) << 10) | n);
+                a.asm_barrier();
+                return true;
+            }
+        }
+        // 2c. __sve_{save,load}_p and sve_flush_live (part 2): `.irp n,0..15 ...`
+        p = body;
+        if (take(".irp") && take("n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15") && eol()) {
+            unsigned pbody = p;
+            bool is_st = take("str");
+            bool is_ld = !is_st && take("ldr");
+            if ((is_st || is_ld) && take("p\\n") && take(",") && take("[%[pregs]") && take(",") &&
+                take("#\\n") && take(",") && take("MUL") && take("VL]") && eol()) {
+                while (eol()) {}
+                if (take(".endr") && skip_tail()) {
+                    char ic[8], cl[16];
+                    if (!cur.match(TK_COLON) || !cur.match(TK_COLON) || !cur.match(TK_LBRACK) ||
+                        cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("pregs") ||
+                        (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                        !cur.match(TK_LPAREN)) return false;
+                    ExprVal ptr = gen_assign(depth + 1);
+                    const TypeRec& pt = env->types[ty_decay(*env, ptr.type_id)];
+                    if ((pt.kind != TY_PTR && (!ty_is_int(pt) || pt.size != 8)) || !cur.match(TK_RPAREN) ||
+                        !cur.match(TK_COLON) || decode(cl, sizeof(cl)) != 6 || !dev_streq_cstr(cl, 6, "memory") ||
+                        cur.pos != cur.end) return false;
+                    a.mov_rr64(RCX, RAX);
+                    a.asm_barrier();
+                    uint32_t base_op = is_st ? 0xe5800060u : 0x85800060u;
+                    for (unsigned n = 0; n < 16; ++n)
+                        a.a64_system(base_op | (((n >> 3) & 3u) << 16) | ((n & 7u) << 10) | n);
+                    a.asm_barrier();
+                    return true;
+                }
+            }
+            p = pbody;
+            if (take("pfalse") && take("p\\n\\().b") && eol() && take(".endr") && eol() &&
+                take("wrffr") && take("p0.b") && skip_tail() && cur.pos == cur.end) {
+                a.asm_barrier();
+                for (unsigned n = 0; n < 16; ++n) a.a64_system(0x2518e400u | n);
+                a.a64_system(0x25289000u); // wrffr p0.b
+                a.asm_barrier();
+                return true;
+            }
+        }
+        // 2d. __sve_save_p ffr (`rdffr`/`pfalse` + `str p0, [%[pffr]]` + `ldr p0, [%[pregs]]`)
+        p = body;
+        {
+            bool is_rdffr = take("rdffr");
+            bool is_pfalse = !is_rdffr && take("pfalse");
+            if ((is_rdffr || is_pfalse) && take("p0.b") && eol() &&
+                take("str") && take("p0") && take(",") && take("[%[pffr]]") && eol() &&
+                take("ldr") && take("p0") && take(",") && take("[%[pregs]]") && skip_tail()) {
+                char ic[8], cl[16];
+                if (!cur.match(TK_COLON) || !cur.match(TK_COLON) ||
+                    !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("pregs") ||
+                    (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                    !cur.match(TK_LPAREN)) return false;
+                ExprVal pregs_v = gen_assign(depth + 1);
+                if (!cur.match(TK_RPAREN) || !cur.match(TK_COMMA)) return false;
+                int32_t pregs_slot = alloc_stack(8, 8);
+                a.mov_mr64(RBP, pregs_slot, RAX);
+                if (!cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("pffr") ||
+                    (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                    !cur.match(TK_LPAREN)) return false;
+                ExprVal pffr_v = gen_assign(depth + 1);
+                (void)pregs_v; (void)pffr_v;
+                if (!cur.match(TK_RPAREN) || !cur.match(TK_COLON) ||
+                    decode(cl, sizeof(cl)) != 6 || !dev_streq_cstr(cl, 6, "memory") || cur.pos != cur.end)
+                    return false;
+                a.mov_rr64(R8, RAX);             // x4 = pffr
+                a.mov_rm64(RCX, RBP, pregs_slot);// x3 = pregs
+                a.asm_barrier();
+                a.a64_system(is_rdffr ? 0x2519f000u : 0x2518e400u); // rdffr/pfalse p0.b
+                a.a64_system(0xe5800080u);                          // str p0, [x4]
+                a.a64_system(0x85800060u);                          // ldr p0, [x3]
+                a.asm_barrier();
+                return true;
+            }
+        }
+        // 2e. __sve_load_p ffr (`ldr p0, [%[pffr]]` + `wrffr p0.b`)
+        p = body;
+        if (take("ldr") && take("p0") && take(",") && take("[%[pffr]]") && eol() &&
+            take("wrffr") && take("p0.b") && skip_tail()) {
+            char ic[8], cl[16];
+            if (!cur.match(TK_COLON) || !cur.match(TK_COLON) ||
+                !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("pffr") ||
+                (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                !cur.match(TK_LPAREN)) return false;
+            ExprVal pffr_v = gen_assign(depth + 1);
+            (void)pffr_v;
+            if (!cur.match(TK_RPAREN) || !cur.match(TK_COLON) ||
+                decode(cl, sizeof(cl)) != 6 || !dev_streq_cstr(cl, 6, "memory") || cur.pos != cur.end)
+                return false;
+            a.mov_rr64(RCX, RAX); // x3 = pffr
+            a.asm_barrier();
+            a.a64_system(0x85800060u); // ldr p0, [x3]
+            a.a64_system(0x25289000u); // wrffr p0.b
+            a.asm_barrier();
+            return true;
+        }
+        return false;
+    }
+
+    // Linux arm64 KVM PACGA(d, n, m) (arch/arm64/kvm/pauth.c).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_pacga(const char* text, unsigned len, int depth, Decoder& decode) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            p = j; return true;
+        };
+        if (!a64_consume_gpr_nums(text, len, p)) return false;
+        unsigned body = p;
+        // SME2 __sme_save_zt / __sme_load_zt: `.inst 0xe13f8000 | ((.L__gpr_num_%[pzt]) << 5)` (str/ldr zt0, [pzt])
+        if (take(".inst")) {
+            bool is_st = take("0xe13f8000") || take("0xE13F8000");
+            bool is_ld = !is_st && (take("0xe11f8000") || take("0xE11F8000"));
+            if ((is_st || is_ld) && take("|") && take("((") && take(".L__gpr_num_%[pzt])") &&
+                take("<<") && take("5)")) {
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+                if (p == len) {
+                    char ic[8], cl[16];
+                    if (!cur.match(TK_COLON) || !cur.match(TK_COLON) ||
+                        !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("pzt") ||
+                        (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+                        !cur.match(TK_LPAREN)) return false;
+                    ExprVal pv = gen_assign(depth + 1);
+                    const TypeRec& pt = env->types[ty_decay(*env, pv.type_id)];
+                    if ((pt.kind != TY_PTR && (!ty_is_int(pt) || pt.size != 8)) || !cur.match(TK_RPAREN) ||
+                        !cur.match(TK_COLON) || decode(cl, sizeof(cl)) != 6 || !dev_streq_cstr(cl, 6, "memory") ||
+                        cur.pos != cur.end) return false;
+                    a.mov_rr64(RCX, RAX); // x3 = pzt
+                    a.asm_barrier();
+                    a.a64_system(is_st ? 0xe13f8060u : 0xe11f8060u); // str/ldr zt0, [x3]
+                    a.asm_barrier();
+                    return true;
+                }
+                return false;
+            }
+        }
+        p = body;
+        if (!take(".inst") || !take("0x9AC03000") || !take("|") ||
+            !take("(") || !take(".L__gpr_num_%[Rd]") || !take("<<") || !take("0") || !take(")") || !take("|") ||
+            !take("(") || !take(".L__gpr_num_%[Rn]") || !take("<<") || !take("5") || !take(")") || !take("|") ||
+            !take("(") || !take(".L__gpr_num_%[Rm]") || !take("<<") || !take("16") || !take(")")) return false;
+        while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+        if (p != len) return false;
+
+        char oc[8], ic[8];
+        if (!cur.match(TK_COLON) || !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT ||
+            cur.tok_val() != decl_fnv1a_cstr("Rd") || (++cur.pos, !cur.match(TK_RBRACK)) ||
+            decode(oc, sizeof(oc)) != 2 || oc[0] != '=' || oc[1] != 'r' || !cur.match(TK_LPAREN))
+            return false;
+        unsigned dst_beg = cur.pos;
+        ExprVal dst = gen_addr(depth + 1);
+        unsigned dst_end = cur.pos;
+        const TypeRec& dt = env->types[dst.type_id];
+        if (!dst.is_lval || dst.bit_width || !ty_is_int(dt) || dt.size != 8 ||
+            !cur.match(TK_RPAREN) || !cur.match(TK_COLON)) return false;
+        int32_t dst_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, dst_slot, RAX);
+        if (!cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("Rn") ||
+            (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+            !cur.match(TK_LPAREN)) return false;
+        ExprVal rn_v = gen_assign(depth + 1);
+        if (!ty_is_int(env->types[ty_decay(*env, rn_v.type_id)]) || !cur.match(TK_RPAREN) || !cur.match(TK_COMMA))
+            return false;
+        int32_t rn_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, rn_slot, RAX);
+        if (!cur.match(TK_LBRACK) || cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("Rm") ||
+            (++cur.pos, !cur.match(TK_RBRACK)) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' ||
+            !cur.match(TK_LPAREN)) return false;
+        ExprVal rm_v = gen_assign(depth + 1);
+        if (!ty_is_int(env->types[ty_decay(*env, rm_v.type_id)]) || !cur.match(TK_RPAREN) || cur.pos != cur.end)
+            return false;
+        a.mov_rr64(R10, RAX);          // x10 = Rm
+        a.mov_rm64(RAX, RBP, rn_slot); // x8 = Rn
+        a.asm_barrier();
+        a.a64_system(0xaa0803e9u);     // mov x9, x8
+        a.a64_system(0x9aca3128u);     // pacga x8, x9, x10
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, dst_slot);
+        emit_store(dst.type_id, RCX, 0, dst.addr_space);
+        if (dst_beg + 1 == dst_end && cur.kinds[dst_beg] == TK_IDENT) {
+            int lid = find_local(cur.vals[dst_beg], cur.src + cur.offs[dst_beg], cur.lens[dst_beg]);
+            if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+        }
+        ++const_memo_epoch;
+        return true;
+    }
+
+    // Linux arm64 __kvm_at(at_op, addr) with __KVM_EXTABLE(1b, 2b) (arch/arm64/include/asm/kvm_asm.h).
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_kvm_at(const char* text, unsigned len, int depth, Decoder& decode) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            p = j; return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+        auto number = [&]() -> unsigned {
+            hsp();
+            if (p >= len || text[p] < '0' || text[p] > '9') return 32;
+            unsigned v = text[p++] - '0';
+            if (!v) return 0;
+            while (p < len && text[p] >= '0' && text[p] <= '9') {
+                v = v * 10u + (unsigned)(text[p++] - '0');
+                if (v >= 32) return 32;
+            }
+            return v;
+        };
+        if (!take("mrs") || !take("%1") || !take(",") || !take("spsr_el2") || !eol() ||
+            !take("mrs") || !take("%2") || !take(",") || !take("elr_el2") || !eol() ||
+            !take("1:") || !a64_consume_gpr_nums(text, len, p) ||
+            !take(".macro") || !take("msr_s,") || !take("sreg,") || !take("rt") || !eol() ||
+            !take(".inst") || !take("(0xd5000000|(\\sreg)|(.L__gpr_num_\\rt))") || !eol() ||
+            !take(".endm") || !eol() || !take("msr_s") || !take("(")) return false;
+
+        unsigned at_code = 0xd5000000u;
+        const unsigned shift[] = {19, 16, 12, 8, 5}, limit[] = {3, 7, 15, 15, 7};
+        for (unsigned i = 0; i < 5; ++i) {
+            if ((i && !take("|")) || !take("((")) return false;
+            unsigned es = p;
+            int pd = 1;
+            while (p < len && pd > 0) {
+                if (text[p] == '(') ++pd;
+                else if (text[p] == ')') --pd;
+                if (pd > 0) ++p;
+            }
+            if (pd != 0) return false;
+            const char* sub = text + es;
+            unsigned slen = p - es;
+            ++p;
+            a64_trim_span(sub, slen);
+            uint32_t v = 0;
+            if (!slen || !a64_eval_u32_expr(sub, slen, v) || v > limit[i] ||
+                !take("<<") || number() != shift[i] || !take(")")) return false;
+            at_code |= v << shift[i];
+        }
+        unsigned op0 = (at_code >> 19) & 3u, crn = (at_code >> 12) & 15u;
+        if (op0 != 1u || crn != 7u) return false; // AT instruction space (op0=1, CRn=7)
+        if (!take(")") || !take(",") || !take("%3") || !eol() ||
+            !take(".purgem") || !take("msr_s") || !eol()) return false;
+        while (eol()) {}
+        if (!take("isb") || !eol() ||
+            !take("b") || !take("9f") || !eol() ||
+            !take("2:") || !take("msr") || !take("spsr_el2") || !take(",") || !take("%1") || !eol() ||
+            !take("msr") || !take("elr_el2") || !take(",") || !take("%2") || !eol() ||
+            !take("mov") || !take("%w0") || !take(",") || !take("%4") || !eol() ||
+            !take("9:") || !eol() ||
+            !take(".pushsection") || !take("__kvm_ex_table") || !take(",") || !take("\"a\"") || !eol() ||
+            !take(".align") || !take("3") || !eol() ||
+            !take(".long") || !take("(") || !take("1b") || !take("-") || !take(".") || !take(")") ||
+            !take(",") || !take("(") || !take("2b") || !take("-") || !take(".") || !take(")") || !eol() ||
+            !take(".popsection")) return false;
+        while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+        if (p != len) return false;
+
+        char oc[8], ic[8];
+        if (!cur.match(TK_COLON) || decode(oc, sizeof(oc)) != 2 || oc[0] != '+' || oc[1] != 'r' ||
+            !cur.match(TK_LPAREN)) return false;
+        unsigned err_beg = cur.pos;
+        ExprVal err_lv = gen_addr(depth + 1);
+        unsigned err_end = cur.pos;
+        if (!err_lv.is_lval || err_lv.bit_width || !ty_is_int(env->types[err_lv.type_id]) ||
+            env->types[err_lv.type_id].size != 4 || !cur.match(TK_RPAREN) || !cur.match(TK_COMMA))
+            return false;
+        int32_t err_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, err_slot, RAX);
+        ExprVal spsr_lv{}, elr_lv{};
+        int32_t spsr_slot = 0, elr_slot = 0;
+        for (unsigned k = 0; k < 2; ++k) {
+            if (decode(oc, sizeof(oc)) != 3 || !dev_streq_cstr(oc, 3, "=&r") || !cur.match(TK_LPAREN)) return false;
+            ExprVal lv = gen_addr(depth + 1);
+            if (!lv.is_lval || lv.bit_width || !ty_is_int(env->types[lv.type_id]) ||
+                env->types[lv.type_id].size != 8 || !cur.match(TK_RPAREN)) return false;
+            int32_t sl = alloc_stack(8, 8);
+            a.mov_mr64(RBP, sl, RAX);
+            if (k == 0) { spsr_lv = lv; spsr_slot = sl; if (!cur.match(TK_COMMA)) return false; }
+            else { elr_lv = lv; elr_slot = sl; }
+        }
+        if (!cur.match(TK_COLON) || decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' || !cur.match(TK_LPAREN)) return false;
+        ExprVal addr_v = gen_assign(depth + 1);
+        const TypeRec& at = env->types[ty_decay(*env, addr_v.type_id)];
+        if ((!ty_is_int(at) && at.kind != TY_PTR) || at.size != 8 || !cur.match(TK_RPAREN) || !cur.match(TK_COMMA))
+            return false;
+        int32_t addr_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, addr_slot, RAX);
+        if (decode(ic, sizeof(ic)) != 1 || ic[0] != 'i' || !cur.match(TK_LPAREN)) return false;
+        unsigned ib = cur.pos, ie = cur.ts->d_match[ib - 1];
+        int64_t err_imm = 0;
+        if (ib >= ie || ie >= cur.end || try_eval_fast_const(ib, ie, err_imm) != 1 || ie + 1 != cur.end) return false;
+        cur.pos = cur.end;
+
+        unsigned base = tu_alloc_asm_text(*env, sizeof(A64JumpSite) + 3);
+        if (base == UINT32_MAX) return false;
+        unsigned id = ((base + 3) & ~3u) + 1;
+        A64JumpSite site{};
+        site.key = UINT32_MAX;
+        site.pc = UINT32_MAX;
+        site.target = UINT32_MAX;
+        site.capability = 0x80000u; // __kvm_ex_table
+        site.alt_pc = UINT32_MAX;
+        site.orig_len = 12;         // 2: is 3 insns after 1: (at, isb, b 9f)
+        site.alt_len = 0;
+        a64_jump_site(*env, id) = site;
+
+        a.asm_barrier();
+        a.mov_rm64(R11, RBP, addr_slot); // x11 = addr
+        a.mov_ri32(R8, (uint32_t)err_imm); // w4 = err_imm
+        a.mov_rm64(RCX, RBP, err_slot);
+        emit_load(err_lv.type_id, RCX, 0, err_lv.addr_space); // w8 = __kvm_at_err
+        a.a64_system(0xd53c400au);             // mrs x10, spsr_el2
+        a.a64_system(0xd53c402eu);             // mrs x14, elr_el2
+        a.a64_system(at_code | 11u, id, 1);    // 1: at <op>, x11
+        a.a64_system(0xd5033fdfu);             // isb
+        a.a64_system(0x14000004u);             // b 9f (+16)
+        a.a64_system(0xd51c400au);             // 2: msr spsr_el2, x10
+        a.a64_system(0xd51c402eu);             // msr elr_el2, x14
+        a.a64_system(0x2a0403e8u);             // mov w8, w4
+        a.asm_barrier();
+        a.mov_rm64(RCX, RBP, err_slot);
+        emit_store(err_lv.type_id, RCX, 0, err_lv.addr_space);
+        a.mov_rr64(RAX, R10);
+        a.mov_rm64(RCX, RBP, spsr_slot);
+        emit_store(spsr_lv.type_id, RCX, 0, spsr_lv.addr_space);
+        a.a64_system(0xaa0e03e8u);             // mov x8, x14
+        a.mov_rm64(RCX, RBP, elr_slot);
+        emit_store(elr_lv.type_id, RCX, 0, elr_lv.addr_space);
+        if (err_beg + 1 == err_end && cur.kinds[err_beg] == TK_IDENT) {
+            int lid = find_local(cur.vals[err_beg], cur.src + cur.offs[err_beg], cur.lens[err_beg]);
+            if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+        }
+        ++const_memo_epoch;
+        return true;
+    }
+
+    // Linux arm64 __const_memcpy_toio_aligned{32,64} (arch/arm64/include/asm/io.h):
+    //   N (2, 4, or 8) lines of `str %{w,x}k, [%N, #{4,8} * k]` with N `"rZ"` + 1 `"r"` inputs.
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_memcpy_toio(const char* text, unsigned len, int depth, Decoder& decode) {
+        unsigned p = 0;
+        auto hsp = [&]() { while (p < len && (text[p] == ' ' || text[p] == '\t')) ++p; };
+        auto take = [&](const char* s) {
+            hsp();
+            unsigned j = p;
+            while (*s) if (j >= len || text[j++] != *s++) return false;
+            p = j; return true;
+        };
+        auto eol = [&]() { hsp(); if (p < len && text[p] == '\n') { ++p; return true; } return false; };
+
+        bool wide = false;
+        unsigned cnt = 0;
+        for (unsigned c : {8u, 4u, 2u}) {
+            for (int w = 0; w < 2; ++w) {
+                p = 0;
+                bool ok = true;
+                for (unsigned k = 0; k < c && ok; ++k) {
+                    if (!take("str") || !take(w ? "%x" : "%w") ||
+                        p >= len || text[p++] != (char)('0' + k) ||
+                        !take(",") || !take("[%") || p >= len || text[p++] != (char)('0' + c) ||
+                        !take(",") || !take(w ? "#8" : "#4") || !take("*") ||
+                        (hsp(), p >= len || text[p++] != (char)('0' + k)) || !take("]")) {
+                        ok = false; break;
+                    }
+                    if (k + 1 < c && !eol()) { ok = false; break; }
+                }
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n')) ++p;
+                if (ok && p == len) { cnt = c; wide = (w != 0); break; }
+            }
+            if (cnt) break;
+        }
+        if (!cnt) return false;
+
+        char ic[8];
+        if (!cur.match(TK_COLON) || !cur.match(TK_COLON)) return false;
+        int32_t val_slot[8];
+        for (unsigned k = 0; k < cnt; ++k) {
+            unsigned cn = decode(ic, sizeof(ic));
+            if ((!dev_streq_cstr(ic, cn, "rZ") && !dev_streq_cstr(ic, cn, "r")) ||
+                !cur.match(TK_LPAREN)) return false;
+            ExprVal v = gen_assign(depth + 1);
+            if (!ty_is_int(env->types[ty_decay(*env, v.type_id)]) || !cur.match(TK_RPAREN) || !cur.match(TK_COMMA))
+                return false;
+            val_slot[k] = alloc_stack(8, 8);
+            a.mov_mr64(RBP, val_slot[k], RAX);
+        }
+        if (decode(ic, sizeof(ic)) != 1 || ic[0] != 'r' || !cur.match(TK_LPAREN)) return false;
+        ExprVal to_v = gen_assign(depth + 1);
+        const TypeRec& tt = env->types[ty_decay(*env, to_v.type_id)];
+        if ((tt.kind != TY_PTR && (!ty_is_int(tt) || tt.size != 8)) || !cur.match(TK_RPAREN)) return false;
+        if (cur.match(TK_COLON) && cur.pos < cur.end) {
+            char cl[16];
+            unsigned cn = decode(cl, sizeof(cl));
+            if (!dev_streq_cstr(cl, cn, "memory")) return false;
+        }
+        if (cur.pos != cur.end) return false;
+
+        // Caller-saved virtual regs disjoint from RCX(x3), RBP(x29), RSP(x15):
+        const uint8_t vregs[8] = {RAX, R10, R11, R8, R9, RDI, RSI, RDX};
+        const uint8_t pregs[8] = {8,   10,  11,  4,  5,  0,   1,   2};
+        a.mov_rr64(RCX, RAX); // x3 = to
+        a.asm_barrier();
+        for (unsigned k = 0; k < cnt; ++k) {
+            if (wide) a.mov_rm64(vregs[k], RBP, val_slot[k]);
+            else a.mov_rm32(vregs[k], RBP, val_slot[k]);
+        }
+        uint32_t base_op = wide ? 0xf9000060u : 0xb9000060u;
+        for (unsigned k = 0; k < cnt; ++k) {
+            a.a64_system(base_op | (k << 10) | pregs[k]); // str w/x<r>, [x3, #k*stride]
+        }
+        a.asm_barrier();
+        return true;
+    }
+
     __device__ __noinline__ int a64_call_target(const char* name, unsigned len) {
         int id = tu_find_sym(*env,cur.src,env->sym_hash,fnv1a_hash(name,len),name,len);
         if (id >= 0) {
@@ -9893,7 +11678,12 @@ struct FuncCompilerT {
             }
             if (!is_goto && first+19<=tpl_len && cur.kind()==TK_COLON &&
                 dev_streq_cstr(tpl+first,19,".arch_extension lse")) {
-                if (!gen_a64_lse(tpl+first,tpl_len-first,depth,decode_strs)) err_code=-102;
+                if (gen_a64_lse(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+                if (!gen_a64_futex(tpl+first,tpl_len-first,depth,decode_strs)) err_code=-102;
                 cur=saved_cur;
                 return;
             }
@@ -9913,7 +11703,29 @@ struct FuncCompilerT {
             if (!is_goto && first<tpl_len && cur.kind()==TK_COLON &&
                 (tpl[first]=='1' || (tpl[first]=='/' && first+1<tpl_len && tpl[first+1]=='/') ||
                  (first+4<=tpl_len && dev_streq_cstr(tpl+first,4,"prfm") && cur.kind(1)!=TK_COLON))) {
-                if (tpl[first]=='1' && gen_a64_extable(tpl+first,tpl_len-first,false,depth,decode_strs)) {
+                if (tpl[first]=='1') {
+                    if (gen_a64_extable(tpl+first,tpl_len-first,false,depth,decode_strs)) {
+                        cur=saved_cur;
+                        return;
+                    }
+                    cur.pos = after_tpl;
+                    if (gen_a64_runtime_const(tpl+first,tpl_len-first,depth,decode_strs)) {
+                        cur=saved_cur;
+                        return;
+                    }
+                }
+                cur.pos = after_tpl;
+                if (gen_a64_futex(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+                if (gen_a64_dec_if_pos64(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+                if (gen_a64_cmpxchg128(tpl+first,tpl_len-first,depth,decode_strs)) {
                     cur=saved_cur;
                     return;
                 }
@@ -9921,6 +11733,123 @@ struct FuncCompilerT {
                 if (!gen_a64_exclusive(tpl+first,tpl_len-first,depth,decode_strs)) err_code=-102;
                 cur=saved_cur;
                 return;
+            }
+            // Linux arm64 FPSIMD/SVE/SME save/restore/flush and LSUI uaccess (.arch_extension fp/sve/sme/lsui)
+            if (!is_goto && first+16<=tpl_len && dev_streq_cstr(tpl+first,16,".arch_extension ")) {
+                if (gen_a64_fpsimd_sve(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+                if (cur.kind()==TK_COLON && gen_a64_futex(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+            }
+            // Linux arm64 KVM PACGA (arch/arm64/kvm/pauth.c)
+            if (!is_goto && first+8<=tpl_len && cur.kind()==TK_COLON &&
+                dev_streq_cstr(tpl+first,4,".irp")) {
+                if (gen_a64_pacga(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+            }
+            // Linux arm64 __kvm_at (arch/arm64/include/asm/kvm_asm.h)
+            if (!is_goto && first+4<=tpl_len && cur.kind()==TK_COLON &&
+                dev_streq_cstr(tpl+first,3,"mrs") && (tpl[first+3]==' ' || tpl[first+3]=='\t')) {
+                if (gen_a64_kvm_at(tpl+first,tpl_len-first,depth,decode_strs)) {
+                    cur=saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
+            }
+            // Linux arm64 write_sysreg_hcr erratum: `dsb nsh; msr hcr_el2, %x0; isb`
+            if (!is_goto && cur.kind()==TK_COLON &&
+                dev_streq_cstr(tpl+first, tpl_len-first, "dsb nsh; msr hcr_el2, %x0; isb")) {
+                bool ok = cur.match(TK_COLON) && cur.match(TK_COLON);
+                unsigned n = ok ? decode_strs(in_c, sizeof(in_c)) : 0;
+                ok = ok && (dev_streq_cstr(in_c, n, "rZ") || dev_streq_cstr(in_c, n, "r")) && cur.match(TK_LPAREN);
+                if (ok) {
+                    ExprVal val = gen_assign(depth + 1);
+                    const TypeRec& vt = env->types[ty_decay(*env, val.type_id)];
+                    ok = ty_is_int(vt) && vt.size == 8 && cur.match(TK_RPAREN) && cur.pos == asm_end;
+                    if (ok) {
+                        a.asm_barrier();
+                        a.a64_system(0xd503379fu); // dsb nsh
+                        a.a64_system(0xd51c1108u); // msr hcr_el2, x8
+                        a.a64_system(0xd5033fdfu); // isb
+                        a.asm_barrier();
+                        cur = saved_cur;
+                        return;
+                    }
+                }
+                err_code = -102;
+                cur = saved_cur;
+                return;
+            }
+            // Linux arm64 qcom_link_stack_sanitisation (arch/arm64/kernel/proton-pack.c):
+            //   mov %0, x30; .rept 16; bl . + 4; .endr; mov x30, %0
+            if (!is_goto && first+4<=tpl_len && cur.kind()==TK_COLON &&
+                dev_streq_cstr(tpl+first, 4, "mov ")) {
+                unsigned qp = first;
+                auto qsp = [&]() { while (qp < tpl_len && tpl[qp] == ' ') ++qp; };
+                auto qtk = [&](const char* s) {
+                    qsp(); unsigned j = qp;
+                    while (*s) if (j >= tpl_len || tpl[j++] != *s++) return false;
+                    qp = j; return true;
+                };
+                auto qeol = [&]() { qsp(); if (qp < tpl_len && tpl[qp] == '\n') { ++qp; return true; } return false; };
+                if (qtk("mov") && qtk("%0") && qtk(",") && qtk("x30") && qeol() &&
+                    qtk(".rept") && qtk("16") && qeol() &&
+                    qtk("bl") && qtk(".") && qtk("+") && qtk("4") && qeol() &&
+                    qtk(".endr") && qeol() &&
+                    qtk("mov") && qtk("x30") && qtk(",") && qtk("%0")) {
+                    while (qp < tpl_len && (tpl[qp] == ' ' || tpl[qp] == '\n')) ++qp;
+                    if (qp == tpl_len) {
+                        bool ok = cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 3 &&
+                                  dev_streq_cstr(out_c, 3, "=&r") && cur.match(TK_LPAREN);
+                        ExprVal dst{};
+                        unsigned dst_beg = cur.pos, dst_end = cur.pos;
+                        if (ok) {
+                            dst = gen_addr(depth + 1);
+                            dst_end = cur.pos;
+                            const TypeRec& dt = env->types[dst.type_id];
+                            ok = dst.is_lval && !dst.bit_width && ty_is_int(dt) && dt.size == 8 &&
+                                 cur.match(TK_RPAREN) && cur.pos == asm_end;
+                        }
+                        if (ok) {
+                            a.mov_rr64(RCX, RAX);
+                            a.asm_barrier();
+                            a.a64_system(0xaa1e03e8u); // mov x8, x30
+                            for (unsigned k = 0; k < 16; ++k) a.a64_system(0x94000001u); // bl .+4
+                            a.a64_system(0xaa0803feu); // mov x30, x8
+                            a.asm_barrier();
+                            emit_store(dst.type_id, RCX, 0, dst.addr_space);
+                            if (dst_beg + 1 == dst_end && cur.kinds[dst_beg] == TK_IDENT) {
+                                int lid = find_local(cur.vals[dst_beg], cur.src + cur.offs[dst_beg], cur.lens[dst_beg]);
+                                if (lid >= 0 && sc->locals[lid].known_kind <= 2) sc->locals[lid].known_kind = 0;
+                            }
+                            ++const_memo_epoch;
+                            cur = saved_cur;
+                            return;
+                        }
+                        err_code = -102;
+                        cur = saved_cur;
+                        return;
+                    }
+                }
+                cur.pos = after_tpl;
+            }
+            // Linux arm64 __const_memcpy_toio_aligned{32,64} (arch/arm64/include/asm/io.h)
+            if (!is_goto && first+4<=tpl_len && cur.kind()==TK_COLON &&
+                dev_streq_cstr(tpl+first, 4, "str ")) {
+                if (gen_a64_memcpy_toio(tpl+first, tpl_len-first, depth, decode_strs)) {
+                    cur = saved_cur;
+                    return;
+                }
+                cur.pos = after_tpl;
             }
             if (!is_goto && !(env->compile_flags & CF_NO_SSE) && tpl_len < 4094 &&
                 cur.kind() == TK_COLON && cur.kind(1) == TK_LBRACK) {
@@ -12630,8 +14559,10 @@ struct FuncCompilerT {
             uint64_t bloom = has_any_const_local ? const_local_bloom : 0ULL;
             for (uint32_t p = cs; p < ce; p++) {
                 uint8_t k = __ldg(cur.kinds + p);
-                if (k == TK_IDENT && bloom != 0ULL) {
-                    if (bloom & (1ULL << (__ldg(cur.vals + p) & 63u))) return true;
+                if (k == TK_IDENT) {
+                    uint64_t ih = __ldg(cur.vals + p);
+                    if (bloom != 0ULL && (bloom & (1ULL << (ih & 63u)))) return true;
+                    if (ih == decl_fnv1a_cstr("__builtin_strcmp")) return true;
                 }
                 if (k == TK_TYPEOF && (env->compile_flags & CF_AARCH64)) return true;
                 if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_CONSTANT_P ||
@@ -12912,6 +14843,120 @@ struct FuncCompilerT {
         if (k == TK_SEMI) { cur.pos++; return; }
         if (k == TK_STATIC_ASSERT) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); return;
+        }
+        // O(1) fast-path for large side-effect-free `(void)(<pure compile-time expr>);`
+        // statements such as Linux `BUILD_BUG_ON(HWEIGHT64(GENMASK(...)))` (up to 180 KB each).
+        if (k == TK_LPAREN && cur.ts->d_match) {
+            uint32_t end_rp = __ldg(cur.ts->d_match + cur.pos);
+            if (end_rp != UINT32_MAX && end_rp >= cur.pos + 35u &&
+                end_rp + 1u < cur.end && __ldg(cur.kinds + end_rp + 1u) == TK_SEMI) {
+                uint32_t s = cur.pos, e = end_rp + 1u;
+                while (s + 4u < e && __ldg(cur.kinds + s) == TK_LPAREN &&
+                       __ldg(cur.ts->d_match + s) == e - 1u) {
+                    ++s; --e;
+                }
+                if (s + 3u < e && __ldg(cur.kinds + s) == TK_LPAREN &&
+                    __ldg(cur.kinds + s + 1u) == TK_VOID &&
+                    __ldg(cur.kinds + s + 2u) == TK_RPAREN) {
+                    bool pure = true;
+                    const uint32_t* dm = cur.ts->d_match;
+                    for (uint32_t q = s + 3u; q < e; ++q) {
+                        uint8_t tk = __ldg(cur.kinds + q);
+                        if (tk == TK_BUILTIN_CONSTANT_P || tk == TK_BUILTIN_TYPES_COMPAT ||
+                            tk == TK_BUILTIN_OFFSETOF) {
+                            if (q + 2u >= e || __ldg(cur.kinds + q + 1u) != TK_LPAREN) { pure = false; break; }
+                            uint32_t rp = __ldg(dm + q + 1u);
+                            if (rp == UINT32_MAX || rp >= e) { pure = false; break; }
+                            q = rp;
+                            continue;
+                        }
+                        if (tk == TK_SIZEOF || tk == TK_ALIGNOF || tk == TK_TYPEOF) {
+                            if (q + 2u >= e || __ldg(cur.kinds + q + 1u) != TK_LPAREN) { pure = false; break; }
+                            uint32_t rp = __ldg(dm + q + 1u);
+                            if (rp == UINT32_MAX || rp >= e) { pure = false; break; }
+                            // O(1) skip for `sizeof(struct { _Static_assert(...); })`; otherwise verify
+                            // no `[` (rules out C99 VLA runtime evaluation inside sizeof/typeof).
+                            if (tk == TK_SIZEOF && q + 5u < rp &&
+                                __ldg(cur.kinds + q + 2u) == TK_STRUCT &&
+                                __ldg(cur.kinds + q + 3u) == TK_LBRACE &&
+                                __ldg(dm + q + 3u) == rp - 1u &&
+                                __ldg(cur.kinds + q + 4u) == TK_STATIC_ASSERT &&
+                                is_static_assert_only_struct_dev(cur.kinds, dm, q + 3u, rp - 1u)) {
+                                q = rp;
+                                continue;
+                            }
+                            bool has_vla_cand = false;
+                            for (uint32_t u = q + 2u; u < rp; ++u) {
+                                uint8_t uk = __ldg(cur.kinds + u);
+                                if (uk == TK_INC || uk == TK_DEC || uk == TK_ASM ||
+                                    (uk >= TK_ASSIGN && uk <= TK_OR_ASSIGN)) {
+                                    has_vla_cand = true;
+                                    break;
+                                }
+                                if (uk == TK_LBRACK || uk == TK_LBRACE) {
+                                    // Allow inner `sizeof(struct { _Static_assert(...); })` without scanning it
+                                    if (uk == TK_LBRACE && u >= q + 4u &&
+                                        __ldg(cur.kinds + u - 1u) == TK_STRUCT &&
+                                        __ldg(cur.kinds + u - 2u) == TK_LPAREN &&
+                                        __ldg(cur.kinds + u - 3u) == TK_SIZEOF) {
+                                        uint32_t irb = __ldg(dm + u);
+                                        if (irb != UINT32_MAX && irb < rp &&
+                                            is_static_assert_only_struct_dev(cur.kinds, dm, u, irb)) {
+                                            u = irb;
+                                            continue;
+                                        }
+                                    }
+                                    has_vla_cand = true;
+                                    break;
+                                }
+                            }
+                            if (has_vla_cand) { pure = false; break; }
+                            q = rp;
+                            continue;
+                        }
+                        if (tk == TK_INT || tk == TK_CHAR || tk == TK_FLOAT ||
+                            tk == TK_LPAREN || tk == TK_RPAREN ||
+                            tk == TK_PLUS || tk == TK_MINUS || tk == TK_TILDE || tk == TK_BANG ||
+                            tk == TK_AMP || tk == TK_CARET || tk == TK_PIPE ||
+                            tk == TK_SHL || tk == TK_SHR ||
+                            (tk >= TK_LT && tk <= TK_NE) ||
+                            tk == TK_LAND || tk == TK_LOR || tk == TK_QUEST || tk == TK_COLON || tk == TK_COMMA ||
+                            tk == TK_VOID || tk == TK_BOOL || tk == TK_CHAR_KW || tk == TK_SHORT ||
+                            tk == TK_INT_KW || tk == TK_LONG || tk == TK_SIGNED || tk == TK_UNSIGNED ||
+                            tk == TK_CONST || tk == TK_STRUCT || tk == TK_UNION || tk == TK_ENUM ||
+                            tk == TK_BUILTIN_CHOOSE_EXPR || tk == TK_BUILTIN_EXPECT ||
+                            (tk >= TK_BUILTIN_BSWAP16 && tk <= TK_BUILTIN_POPCOUNTLL) ||
+                            tk == TK_BUILTIN_FFS || tk == TK_BUILTIN_FFSLL) {
+                            continue;
+                        }
+                        if (tk == TK_STAR) {
+                            // Binary multiply by integer literal (never unary pointer dereference).
+                            bool prev_int = (q > s + 3u && __ldg(cur.kinds + q - 1u) == TK_INT);
+                            bool next_int = (q + 1u < e && __ldg(cur.kinds + q + 1u) == TK_INT);
+                            if (prev_int || next_int) continue;
+                            pure = false; break;
+                        }
+                        if (tk == TK_IDENT) {
+                            // Only typedefs (for casts like `(u64)`) and enum constants (never calls or variables).
+                            if (q + 1u < e && __ldg(cur.kinds + q + 1u) == TK_LPAREN) { pure = false; break; }
+                            uint64_t vh = cur.vals[q];
+                            const char* vn = cur.src + cur.offs[q];
+                            uint32_t vl = cur.lens[q];
+                            if (find_local(vh, vn, vl) >= 0) { pure = false; break; }
+                            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, vh, vn, vl);
+                            if (sid >= 0 && (env->syms[sid].kind == SYM_TYPEDEF || env->syms[sid].kind == SYM_ENUMVAL))
+                                continue;
+                            pure = false; break;
+                        }
+                        pure = false;
+                        break;
+                    }
+                    if (pure) {
+                        cur.pos = end_rp + 2u;
+                        return;
+                    }
+                }
+            }
         }
         if (k == TK_ASM) {
             if constexpr (ENABLE_INLINE_ASM) {

@@ -135,7 +135,7 @@ static constexpr uint32_t MAX_CUSTOM_SECS_TU = 2048;
 // must fit in CUDA's 48 KiB static shared memory budget.
 static_assert(5 * sizeof(uint32_t) * MAX_CUSTOM_SECS_TU + 2048 <= 48 * 1024);
 static_assert(MAX_CUSTOM_SECS_TU + SEC_FIRST_CUSTOM <= 4096, "RelocRec source section overflow");
-static constexpr uint32_t MAX_CDATA_ITEMS_TU = MAX_CUSTOM_SECS_TU;
+static constexpr uint32_t MAX_CDATA_ITEMS_TU = 2 * MAX_CUSTOM_SECS_TU;
 
 struct CustomSecRec {
     uint64_t name_hash;
@@ -663,18 +663,43 @@ static __device__ __noinline__ bool a64_has_f80_member(
     return false;
 }
 
+// Return true if any reachable leaf in `t` is a floating-point scalar or SIMD
+// vector (failing closed on depth exhaustion or OOB indices). A >16B composite
+// with zero FP/vector members can never be an AAPCS64 HFA/HVA.
+static __device__ __noinline__ bool a64_has_fp_or_vec_member(
+    const TuEnv& env, const TypeRec& t, unsigned depth)
+{
+    if (!depth) return true;
+    if (t.kind==TY_FP16 || t.kind==TY_F16 || t.kind==TY_F32 || t.kind==TY_F64 || t.kind==TY_F80 ||
+        a64_vector(env,t) || a64_vector_d(env,t)) return true;
+    if (t.kind==TY_ARRAY)
+        return t.base>=env.max_types ||
+               a64_has_fp_or_vec_member(env,env.types[t.base],depth-1);
+    if (t.kind!=TY_STRUCT && t.kind!=TY_UNION) return false;
+    if (t.members_start>=env.max_fields || t.members_count>env.max_fields-t.members_start)
+        return true;
+    for (unsigned i=0; i<t.members_count; ++i) {
+        const FieldRec& f = env.fields[t.members_start+i];
+        if (f.pad==2) continue;
+        if (f.type_id>=env.max_types) return true;
+        if (a64_has_fp_or_vec_member(env,env.types[f.type_id],depth-1)) return true;
+    }
+    return false;
+}
+
 // AAPCS64 passes any composite > 16 bytes that is not an HFA/HVA indirectly
 // (by reference in x0..x7 / stack, or via x8 for return values), regardless
 // of whether its members are integers or floating-point scalars.
 // Composites > 64 bytes can never be HFAs/HVAs (max 4 elements of <= 16 bytes).
-// For 17..64 bytes, reject packed/union/vector/empty HFA/HVA shapes that
-// `a64_simd_count` does not classify.
+// For 17..64 bytes containing FP or SIMD vector members, reject packed/union/
+// vector/empty HFA/HVA shapes that `a64_simd_count` does not classify.
 __device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
     if ((t.kind!=TY_STRUCT && t.kind!=TY_UNION) || !t.is_complete || t.size<=16 || t.align>8) return false;
     if (&t==&env.types[TID_VA_LIST]) return true;
     if (a64_simd_count(env,t)) return false;
     if (a64_has_f80_member(env,t,12)) return false;
-    if (t.size<=64 && a64_has_unclassified_hfa_member(env,t,12,t.is_packed,t.size<=32)) return false;
+    if (t.size<=64 && a64_has_fp_or_vec_member(env,t,12) &&
+        a64_has_unclassified_hfa_member(env,t,12,t.is_packed,t.size<=32)) return false;
     return true;
 }
 

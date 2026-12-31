@@ -58,6 +58,27 @@ struct A64SysReg {
                 !take(".endm\n") || !take("mrs_s %0,")) return {};
         }
         if (!take("(")) return {};
+        // Peel optional redundant enclosing parentheses (e.g. `read_sysreg_s((reg))`).
+        unsigned extra_parens = 0;
+        for (;;) {
+            unsigned save = pos;
+            if (!take("(")) break;
+            int pd = 1;
+            unsigned q = pos;
+            while (q < n && pd > 0) {
+                if (text[q] == '(') ++pd;
+                else if (text[q] == ')') --pd;
+                ++q;
+            }
+            if (pd != 0) { pos = save; break; }
+            while (q < n && text[q] == ' ') ++q;
+            if (q < n && text[q] == ')') {
+                ++extra_parens;
+            } else {
+                pos = save;
+                break;
+            }
+        }
         unsigned code=write ? 0xd5000000 : 0xd5200000;
         const unsigned shift[]={19,16,12,8,5}, limit[]={3,7,15,15,7};
         for (unsigned i=0; i<5; ++i) {
@@ -80,6 +101,8 @@ struct A64SysReg {
             code |= v << shift[i];
         }
         if (!take(")")) return {};
+        for (unsigned k = 0; k < extra_parens; ++k)
+            if (!take(")")) return {};
         bool zero=false;
         if (write) {
             if (!take(",")) return {};
@@ -87,10 +110,14 @@ struct A64SysReg {
             if (!zero && !take("%x0")) return {};
         }
         if (!take("\n") || !take(write ? ".purgem msr_s" : ".purgem mrs_s") || pos!=n) return {};
-        // op0 < 2 is outside the system register space. Only accept the
-        // explicit SMSTART/SMSTOP aliases used with a literal zero register.
-        if (((code>>19)&3)<2) {
-            if (!zero || (code!=0xd5034260u && code!=0xd5034360u && code!=0xd5034660u)) return {};
+        // op0 < 2 is outside the system register space. Accept the explicit
+        // SMSTART/SMSTOP aliases (with xzr) and GICv5 system instructions
+        // (op0 == 1, crn == 12: gic_insn / gicr_insn).
+        unsigned op0 = (code >> 19) & 3u, crn = (code >> 12) & 15u;
+        if (op0 < 2u) {
+            bool gicv5 = (op0 == 1u && crn == 12u);
+            bool sm = zero && (code == 0xd5034260u || code == 0xd5034360u || code == 0xd5034660u);
+            if (!gicv5 && !sm) return {};
         }
         return A64SysInsn::transfer(code,write,zero);
     }
@@ -110,9 +137,12 @@ struct A64SysReg {
             if (crm>15 || !take("_")) return 0;
             unsigned op2=number();
             if (op2>7 || pos!=n) return 0;
-            // Allow ARMv8.7-A WFET (s0_3_c1_c0_0) and WFIT (s0_3_c1_c0_1) writes.
+            // Allow ARMv8.7-A WFET/WFIT writes (s0_3_c1_c0_{0,1}) and GICv5
+            // system instructions (op0 == 1, crn == 12: s1_*_c12_*).
             if (op0<2) {
-                if (!write || op0!=0 || op1!=3 || crn!=1 || crm!=0 || op2>1) return 0;
+                bool gicv5 = (op0==1 && crn==12);
+                bool wfxt = (write && op0==0 && op1==3 && crn==1 && crm==0 && op2<=1);
+                if (!gicv5 && !wfxt) return 0;
             }
             return op0<<14 | op1<<11 | crn<<7 | crm<<3 | op2;
         }

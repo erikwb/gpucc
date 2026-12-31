@@ -241,7 +241,8 @@ struct A64Sections {
     uint8_t* out;
     char* strings;
     Elf64_Shdr_Dev* headers;
-    unsigned jump_rela = 0, jump_count = 0, alt_off = 0, alt_rela = 0, alt_count = 0, ex_count = 0;
+    unsigned jump_rela = 0, jump_count = 0, alt_off = 0, alt_rela = 0, alt_count = 0, ex_count = 0, kvm_ex_count = 0;
+    bool rt_overflow = false;
 
     __device__ uint32_t name(const char* s) {
         unsigned off = names;
@@ -251,16 +252,110 @@ struct A64Sections {
         } while (*s++);
         return off;
     }
+    __device__ uint32_t name_prefixed(const char* prefix, const char* s, unsigned n) {
+        unsigned off = names;
+        while (*prefix) {
+            if (strings) strings[names] = *prefix;
+            ++names;
+            ++prefix;
+        }
+        for (unsigned i = 0; i < n; ++i) {
+            if (strings) strings[names] = s[i];
+            ++names;
+        }
+        if (strings) strings[names] = '\0';
+        ++names;
+        return off;
+    }
     // Each writable static key record contains two PREL32 offsets and
     // one PREL64 key. The latter carries the branch bit in its addend.
     __device__ void jump_table(const TuEnv& env, const TuDesc& td, const FuncJob* jobs, unsigned symtab) {
+        static constexpr unsigned MAX_RT_SECS = 32;
+        uint32_t rt_off[MAX_RT_SECS];
+        uint32_t rt_len[MAX_RT_SECS];
+        uint32_t rt_cnt[MAX_RT_SECS];
+        unsigned rt_n = 0;
         for (unsigned i=0; i<td.func_count; ++i)
             for (unsigned id=jobs[td.func_start+i].jump_head; id; id=a64_jump_site(env,id).next) {
-                unsigned cap = a64_jump_site(env,id).capability;
-                if (cap & 0x40000u) ++ex_count;
+                const A64JumpSite& site = a64_jump_site(env,id);
+                unsigned cap = site.capability;
+                if (cap & 0x100000u) {
+                    const char* nm = env.asm_text + site.key;
+                    unsigned nl = site.addend;
+                    unsigned k = 0;
+                    for (; k < rt_n; ++k) {
+                        if (rt_len[k] == nl && dev_streq(env.asm_text + rt_off[k], nl, nm, nl)) {
+                            ++rt_cnt[k];
+                            break;
+                        }
+                    }
+                    if (k == rt_n) {
+                        if (rt_n < MAX_RT_SECS) {
+                            rt_off[rt_n] = site.key;
+                            rt_len[rt_n] = nl;
+                            rt_cnt[rt_n] = 1;
+                            ++rt_n;
+                        } else {
+                            rt_overflow = true;
+                        }
+                    }
+                } else if (cap & 0x80000u) ++kvm_ex_count;
+                else if (cap & 0x40000u) ++ex_count;
                 else if (cap) ++alt_count;
                 else ++jump_count;
             }
+        for (unsigned r = 0; r < rt_n; ++r) {
+            const char* nm = env.asm_text + rt_off[r];
+            unsigned nl = rt_len[r];
+            unsigned cnt = rt_cnt[r];
+            unsigned table = name_prefixed("", nm, nl);
+            unsigned rela = name_prefixed(".rela", nm, nl);
+            pos = (pos + 3u) & ~3u;
+            unsigned r_rela = (pos + 4u * cnt + 7u) & ~7u;
+            if (out) {
+                headers[count] = {table, 1, 2, 0, pos, 4u * cnt, 0, 0, 1, 0};
+                headers[count + 1] = {rela, 4, 0x40, 0, r_rela, 24u * cnt, symtab, count, 8, 24};
+                auto dst = (Elf64_Rela_Dev*)(out + r_rela);
+                unsigned j = 0;
+                for (unsigned i = 0; i < td.func_count; ++i) {
+                    const FuncJob& job = jobs[td.func_start + i];
+                    for (unsigned id = job.jump_head; id; id = a64_jump_site(env, id).next) {
+                        const A64JumpSite& site = a64_jump_site(env, id);
+                        if (!(site.capability & 0x100000u)) continue;
+                        if (site.addend != nl || !dev_streq(env.asm_text + site.key, nl, nm, nl)) continue;
+                        uint64_t sec = env.syms[job.sym_id].section;
+                        elf_write_rela_64(dst, j, 4u * j, (sec << 32) | 261, job.text_sec_off + site.pc);
+                        ++j;
+                    }
+                }
+            }
+            count += 2;
+            pos = r_rela + 24u * cnt;
+        }
+        if (kvm_ex_count) {
+            unsigned table=name("__kvm_ex_table"), rela=name(".rela__kvm_ex_table");
+            pos=(pos+7u)&~7u;
+            unsigned kex_rela=(pos+8u*kvm_ex_count+7u)&~7u;
+            if (out) {
+                headers[count]={table,1,2,0,pos,8u*kvm_ex_count,0,0,8,0};
+                headers[count+1]={rela,4,0x40,0,kex_rela,48u*kvm_ex_count,symtab,count,8,24};
+                auto dst=(Elf64_Rela_Dev*)(out+kex_rela);
+                unsigned j=0;
+                for (unsigned i=0; i<td.func_count; ++i) {
+                    const FuncJob& job=jobs[td.func_start+i];
+                    for (unsigned id=job.jump_head; id; id=a64_jump_site(env,id).next) {
+                        const A64JumpSite& site=a64_jump_site(env,id);
+                        if (!(site.capability & 0x80000u)) continue;
+                        uint64_t sec=env.syms[job.sym_id].section;
+                        elf_write_rela_64(dst,2*j,8u*j,(sec<<32)|261,job.text_sec_off+site.pc);
+                        elf_write_rela_64(dst,2*j+1,8u*j+4,(sec<<32)|261,job.text_sec_off+site.target);
+                        ++j;
+                    }
+                }
+            }
+            count+=2;
+            pos=kex_rela+48u*kvm_ex_count;
+        }
         if (ex_count) {
             unsigned table=name("__ex_table"), rela=name(".rela__ex_table");
             pos=(pos+3u)&~3u;
@@ -300,7 +395,7 @@ struct A64Sections {
                     const FuncJob& job=jobs[td.func_start+i];
                     for (unsigned id=job.jump_head; id; id=a64_jump_site(env,id).next) {
                         const A64JumpSite& site=a64_jump_site(env,id);
-                        if (!site.capability || (site.capability & 0x40000u)) continue;
+                        if (!site.capability || (site.capability & 0x1c0000u)) continue;
                         uint64_t sec=env.syms[job.sym_id].section;
                         elf_write_rela_64(dst,2*j,12*j,(sec<<32)|261,job.text_sec_off+site.pc);
                         if (site.capability & 0x10000u) {
@@ -1080,6 +1175,7 @@ static __global__ void k_elf_emit_tus(
         if (add_extra) {
             A64Sections writer{extra_start,base_names,11u+nc+n_crelas,out,(char*)out+s_shstr_off,sh};
             writer.add(env,td,d_jobs,nc,sec_symtab,debug);
+            if (writer.rt_overflow && failed) atomicMin(failed,tu);
             s_jump_rela=writer.jump_rela;
             s_jump_count=writer.jump_count;
             s_alt_off=writer.alt_off;

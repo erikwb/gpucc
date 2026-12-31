@@ -1499,6 +1499,64 @@ struct A64ModuleAsm {
         end_statement();
         if (p==len) return false;
         while (p<len) {
+            if (take_kw(".weak") || take_kw(".globl") || take_kw(".global")) {
+                bool is_weak = (text[p - 1] == 'k');
+                if (!space()) return false;
+                unsigned as = p;
+                if (p >= len || !is_ident_start_ch((unsigned char)text[p])) return false;
+                ++p;
+                while (p < len && (is_ident_cont_ch((unsigned char)text[p]) || text[p] == '.')) ++p;
+                unsigned an = p - as;
+                if (!end_statement() || !take_kw(".set") || !space()) return false;
+                unsigned as2 = p;
+                if (p >= len || !is_ident_start_ch((unsigned char)text[p])) return false;
+                ++p;
+                while (p < len && (is_ident_cont_ch((unsigned char)text[p]) || text[p] == '.')) ++p;
+                unsigned an2 = p - as2;
+                if (an2 != an || !dev_streq(text + as, an, text + as2, an2)) return false;
+                space();
+                if (!take(",")) return false;
+                space();
+                unsigned ts = p;
+                if (p >= len || !is_ident_start_ch((unsigned char)text[p])) return false;
+                ++p;
+                while (p < len && (is_ident_cont_ch((unsigned char)text[p]) || text[p] == '.')) ++p;
+                unsigned tn = p - ts;
+                if (!end_statement()) return false;
+                unsigned t_off = save(ts, tn);
+                if (t_off == UINT32_MAX) return false;
+                uint64_t ah = fnv1a_hash(text + as, an);
+                int sid = tu_find_sym(env, src, env.sym_hash, ah, text + as, an);
+                if (sid >= 0) {
+                    SymRec& sym = env.syms[sid];
+                    if ((sym.kind != SYM_FUNC && sym.kind != SYM_VAR) ||
+                        sym.is_defined || sym.is_tls || sym.asm_name_len) return false;
+                    sym.is_alias = 1;
+                    sym.alias_off = t_off;
+                    sym.alias_len = tn;
+                    sym.is_defined = 1;
+                    sym.linkage = LINK_GLOBAL;
+                    if (is_weak) sym.is_weak = 1;
+                } else {
+                    unsigned a_off = save(as, an);
+                    if (a_off == UINT32_MAX) return false;
+                    SymRec sym{};
+                    sym.name_hash = ah;
+                    sym.name_off = a_off;
+                    sym.name_len = an;
+                    sym.kind = SYM_FUNC;
+                    sym.type_id = TID_VOID;
+                    sym.linkage = LINK_GLOBAL;
+                    sym.section = SEC_UNDEF;
+                    sym.is_weak = is_weak ? 1 : 0;
+                    sym.is_alias = 1;
+                    sym.alias_off = t_off;
+                    sym.alias_len = tn;
+                    sym.is_defined = 1;
+                    if (tu_add_sym(env, env.sym_hash, sym) < 0) return false;
+                }
+                continue;
+            }
             if (take_kw(".pushsection")) {
                 unsigned save_p = p;
                 if (parse_btf_ids()) continue;
